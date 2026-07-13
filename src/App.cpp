@@ -1,9 +1,8 @@
-#define UNICODE
-#define _UNICODE
 
 #include "AkiCore.h"
 
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <mmsystem.h>
