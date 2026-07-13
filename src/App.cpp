@@ -564,7 +564,7 @@ HWND CreateControl(const wchar_t* className, const wchar_t* text, DWORD style,
 }
 
 void CreateMainControls(HWND window) {
-    HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
     gApp.openButton = CreateControl(L"BUTTON", L"Open ROM...", BS_PUSHBUTTON | WS_TABSTOP, IDC_OPEN_ROM, window);
     gApp.exportCsvButton = CreateControl(L"BUTTON", L"Export report...", BS_PUSHBUTTON | WS_TABSTOP, IDC_EXPORT_CSV, window);
