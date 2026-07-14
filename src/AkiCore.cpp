@@ -36,6 +36,34 @@ uint32_t ReadBe32(const std::vector<uint8_t>& data, size_t offset) {
            static_cast<uint32_t>(data[offset + 3]);
 }
 
+uint16_t ReadLe16(const std::vector<uint8_t>& data, size_t offset) {
+    if (offset + 2 > data.size()) throw std::out_of_range("ReadLe16");
+    return static_cast<uint16_t>(data[offset] |
+                                 (static_cast<uint16_t>(data[offset + 1]) << 8));
+}
+
+uint32_t ReadLe32(const std::vector<uint8_t>& data, size_t offset) {
+    if (offset + 4 > data.size()) throw std::out_of_range("ReadLe32");
+    return static_cast<uint32_t>(data[offset]) |
+           (static_cast<uint32_t>(data[offset + 1]) << 8) |
+           (static_cast<uint32_t>(data[offset + 2]) << 16) |
+           (static_cast<uint32_t>(data[offset + 3]) << 24);
+}
+
+void WriteBe32(std::vector<uint8_t>& data, size_t offset, uint32_t value) {
+    if (offset + 4 > data.size()) throw std::out_of_range("WriteBe32");
+    data[offset] = static_cast<uint8_t>((value >> 24) & 0xFF);
+    data[offset + 1] = static_cast<uint8_t>((value >> 16) & 0xFF);
+    data[offset + 2] = static_cast<uint8_t>((value >> 8) & 0xFF);
+    data[offset + 3] = static_cast<uint8_t>(value & 0xFF);
+}
+
+uint32_t RotateLeft32(uint32_t value, uint32_t amount) {
+    amount &= 31U;
+    if (amount == 0) return value;
+    return (value << amount) | (value >> (32U - amount));
+}
+
 void WriteLe16(std::ostream& out, uint16_t value) {
     const char bytes[2]{
         static_cast<char>(value & 0xFF),
@@ -233,32 +261,39 @@ void AddAlternateUnique(RateInfo& info, uint32_t rate) {
     }
 }
 
-std::map<uint16_t, std::vector<uint8_t>> TraceWm2kBank1PitchKeys(const LoadedRom& rom) {
+
+std::map<uint16_t, std::vector<uint8_t>> TraceAkiBankPitchKeys(
+    const LoadedRom& rom,
+    const BankDefinition& bank,
+    uint32_t bankSoundCount) {
     std::map<uint16_t, std::vector<uint8_t>> result;
-    constexpr uint32_t objectOffset = 0x012B1EB0;
-    if (rom.z64.size() < objectOffset + 0x20) return result;
+    const uint32_t objectOffset = bank.sequenceObjectOffset;
+    if (objectOffset == 0 || rom.z64.size() < objectOffset + 0x20) return result;
 
     try {
         const uint32_t wrapperCount = ReadBe32(rom.z64, objectOffset);
+        const uint32_t selectorCount = ReadBe32(rom.z64, objectOffset + 8);
         const uint32_t selectorMapRelative = ReadBe32(rom.z64, objectOffset + 0x14);
         if (wrapperCount == 0 || wrapperCount > 0x1000) return result;
-        if (selectorMapRelative < 0x20 || objectOffset + selectorMapRelative >= rom.z64.size()) return result;
-
-        uint32_t bank1Count = 0;
-        for (const auto& sound : rom.sounds) {
-            if (sound.bankId == 1) bank1Count = std::max<uint32_t>(bank1Count, sound.soundId + 1);
+        if (selectorCount == 0 || selectorCount > bankSoundCount) return result;
+        if (selectorMapRelative < 0x20 ||
+            static_cast<uint64_t>(objectOffset) + selectorMapRelative +
+                    static_cast<uint64_t>(selectorCount) * 2 >
+                rom.z64.size()) {
+            return result;
         }
-        if (bank1Count == 0 || objectOffset + selectorMapRelative + bank1Count * 2 > rom.z64.size()) return result;
 
-        std::vector<uint16_t> selectorToWave(bank1Count);
-        for (uint32_t i = 0; i < bank1Count; ++i) {
-            selectorToWave[i] = ReadBe16(rom.z64, objectOffset + selectorMapRelative + i * 2);
+        std::vector<uint16_t> selectorToWave(selectorCount);
+        for (uint32_t i = 0; i < selectorCount; ++i) {
+            selectorToWave[i] =
+                ReadBe16(rom.z64, objectOffset + selectorMapRelative + i * 2);
+            if (selectorToWave[i] >= bankSoundCount) return {};
         }
 
         std::vector<uint32_t> starts(wrapperCount);
         for (uint32_t i = 0; i < wrapperCount; ++i) {
             const size_t entry = objectOffset + 0x18 + i * 8;
-            if (entry + 4 > rom.z64.size()) return result;
+            if (entry + 8 > rom.z64.size()) return {};
             starts[i] = ReadBe32(rom.z64, entry);
         }
 
@@ -275,8 +310,12 @@ std::map<uint16_t, std::vector<uint8_t>> TraceWm2kBank1PitchKeys(const LoadedRom
 
         for (uint32_t wrapper = 0; wrapper < wrapperCount; ++wrapper) {
             const uint32_t startRelative = starts[wrapper];
-            const uint32_t endRelative = (wrapper + 1 < wrapperCount) ? starts[wrapper + 1] : selectorMapRelative;
-            if (startRelative >= endRelative || objectOffset + endRelative > rom.z64.size()) continue;
+            const uint32_t endRelative =
+                (wrapper + 1 < wrapperCount) ? starts[wrapper + 1] : selectorMapRelative;
+            if (startRelative >= endRelative ||
+                static_cast<uint64_t>(objectOffset) + endRelative > rom.z64.size()) {
+                continue;
+            }
 
             size_t pos = objectOffset + startRelative;
             const size_t end = objectOffset + endRelative;
@@ -287,6 +326,7 @@ std::map<uint16_t, std::vector<uint8_t>> TraceWm2kBank1PitchKeys(const LoadedRom
                 if (value >= 0x80) {
                     const uint8_t opcode = value;
                     if (opcode == 0x80) break;
+
                     size_t parameterLength = 0;
                     if (variableOps.count(opcode)) {
                         if (pos >= end) break;
@@ -294,16 +334,20 @@ std::map<uint16_t, std::vector<uint8_t>> TraceWm2kBank1PitchKeys(const LoadedRom
                     } else if (opcode == 0xAB) {
                         if (pos >= end) break;
                         parameterLength = 1;
-                        if (pos + 1 < end) parameterLength += (rom.z64[pos + 1] & 0x80) ? 2 : 1;
+                        if (pos + 1 < end) {
+                            parameterLength += (rom.z64[pos + 1] & 0x80) ? 2 : 1;
+                        }
                     } else {
                         const auto it = fixedLengths.find(opcode);
                         if (it == fixedLengths.end()) break;
                         parameterLength = static_cast<size_t>(it->second);
                     }
+
                     if (pos + parameterLength > end) break;
                     if (opcode == 0x81 && parameterLength > 0) {
                         if ((rom.z64[pos] & 0x80) && parameterLength >= 2) {
-                            selector = ((rom.z64[pos] & 0x7F) << 8) | rom.z64[pos + 1];
+                            selector = ((rom.z64[pos] & 0x7F) << 8) |
+                                       rom.z64[pos + 1];
                         } else {
                             selector = rom.z64[pos];
                         }
@@ -321,7 +365,9 @@ std::map<uint16_t, std::vector<uint8_t>> TraceWm2kBank1PitchKeys(const LoadedRom
                 if (!selector || *selector >= selectorToWave.size()) continue;
                 const uint16_t waveId = selectorToWave[*selector];
                 auto& keys = result[waveId];
-                if (std::find(keys.begin(), keys.end(), pitchKey) == keys.end()) keys.push_back(pitchKey);
+                if (std::find(keys.begin(), keys.end(), pitchKey) == keys.end()) {
+                    keys.push_back(pitchKey);
+                }
             }
         }
     } catch (...) {
@@ -330,15 +376,183 @@ std::map<uint16_t, std::vector<uint8_t>> TraceWm2kBank1PitchKeys(const LoadedRom
     return result;
 }
 
+uint32_t AkiPlaybackRateFromPitch(uint32_t mixerRateHz,
+                                  uint8_t pitchKey,
+                                  int16_t coarseTuneSemitones) {
+    if (mixerRateHz == 0) return 0;
+    const double semitoneOffset =
+        static_cast<int>(pitchKey) - 48 + static_cast<int>(coarseTuneSemitones);
+    const double rate =
+        static_cast<double>(mixerRateHz) * std::pow(2.0, semitoneOffset / 12.0);
+    return static_cast<uint32_t>(std::llround(rate));
+}
+
+std::map<uint16_t, std::vector<uint8_t>> TraceWm2kBank1PitchKeys(const LoadedRom& rom) {
+    if (!rom.profile) return {};
+    const auto bankIt = std::find_if(
+        rom.profile->banks.begin(),
+        rom.profile->banks.end(),
+        [](const BankDefinition& bank) { return bank.bankId == 1; });
+    if (bankIt == rom.profile->banks.end()) return {};
+
+    uint32_t bankSoundCount = 0;
+    for (const auto& sound : rom.sounds) {
+        if (sound.bankId == 1) {
+            bankSoundCount = std::max<uint32_t>(bankSoundCount, sound.soundId + 1);
+        }
+    }
+    return TraceAkiBankPitchKeys(rom, *bankIt, bankSoundCount);
+}
+
 uint32_t Wm2kRateFromPitch(uint8_t pitchKey) {
     const double rate = 11025.0 * std::pow(2.0, (static_cast<int>(pitchKey) - 0x1F) / 12.0);
     return static_cast<uint32_t>(std::llround(rate));
+}
+
+bool IsBlankRomByte(uint8_t value) {
+    return value == 0x00 || value == 0xFF;
+}
+
+uint32_t Align16(uint32_t value) {
+    return (value + 0x0FU) & ~0x0FU;
+}
+
+size_t Align16Size(size_t value) {
+    return (value + 0x0FU) & ~static_cast<size_t>(0x0F);
+}
+
+uint32_t FindTrailingPaddingStart(const std::vector<uint8_t>& data) {
+    size_t pos = data.size();
+    while (pos > 0 && IsBlankRomByte(data[pos - 1])) --pos;
+    return static_cast<uint32_t>(std::min<size_t>(data.size(), pos));
+}
+
+const BankDefinition* FindBankDefinition(const LoadedRom& rom, uint16_t bankId) {
+    if (!rom.profile) return nullptr;
+    for (const auto& bank : rom.profile->banks) {
+        if (bank.bankId == bankId) return &bank;
+    }
+    return nullptr;
+}
+
+bool ComputeBankAllocation(const LoadedRom& rom,
+                           const BankDefinition& bank,
+                           BankAllocation& allocation,
+                           std::string& error) {
+    allocation = {};
+    allocation.bankId = bank.bankId;
+    allocation.controlStartOffset = bank.controlOffset;
+    allocation.normalControlEndOffset = bank.waveOffset;
+    allocation.waveStartOffset = bank.waveOffset;
+
+    if (bank.controlOffset >= rom.z64.size() || bank.waveOffset >= rom.z64.size() ||
+        bank.controlOffset >= bank.waveOffset) {
+        error = "Bank " + Hex4(bank.bankId) + " has invalid configured CTL/TBL offsets.";
+        return false;
+    }
+
+    uint32_t waveEnd = 0;
+    if (rom.profile) {
+        for (const auto& other : rom.profile->banks) {
+            if (other.controlOffset > bank.waveOffset &&
+                (waveEnd == 0 || other.controlOffset < waveEnd)) {
+                waveEnd = other.controlOffset;
+            }
+        }
+    }
+    if (waveEnd == 0 && rom.profile) {
+        if (rom.profile->id == GameId::WrestleMania2000) waveEnd = 0x01B20CD0;
+        else if (rom.profile->id == GameId::VirtualProWrestling2) waveEnd = 0x01F445B0;
+    }
+    if (waveEnd == 0) waveEnd = FindTrailingPaddingStart(rom.z64);
+    if (waveEnd <= bank.waveOffset || waveEnd > rom.z64.size()) {
+        waveEnd = static_cast<uint32_t>(rom.z64.size());
+    }
+    allocation.normalWaveEndOffset = waveEnd;
+    return true;
+}
+
+bool ValidateBlankExtension(const LoadedRom& rom,
+                            uint32_t normalEnd,
+                            uint32_t overrideEnd,
+                            bool force,
+                            const char* regionName,
+                            std::string& error) {
+    if (overrideEnd <= normalEnd || force) return true;
+    if (overrideEnd > rom.z64.size()) {
+        error = std::string(regionName) + " override end is outside the ROM.";
+        return false;
+    }
+    for (uint32_t offset = normalEnd; offset < overrideEnd; ++offset) {
+        if (!IsBlankRomByte(rom.z64[offset])) {
+            error = std::string(regionName) + " override area is not blank at ROM 0x" +
+                    Hex8(offset) + ". Enable Force only if you have manually verified this range is safe.";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ResolveBankWriteLimits(const LoadedRom& rom,
+                            const BankAllocation& allocation,
+                            const BankWriteOptions* options,
+                            uint32_t& allowedControlEnd,
+                            uint32_t& allowedWaveEnd,
+                            bool& overrideUsed,
+                            std::string& error) {
+    allowedControlEnd = allocation.normalControlEndOffset;
+    allowedWaveEnd = allocation.normalWaveEndOffset;
+    overrideUsed = false;
+
+    if (options && options->enableSizeOverride) {
+        overrideUsed = true;
+        if (options->controlEndOffset != 0) allowedControlEnd = options->controlEndOffset;
+        if (options->waveEndOffset != 0) allowedWaveEnd = options->waveEndOffset;
+    }
+
+    if (allowedControlEnd <= allocation.controlStartOffset) {
+        error = "CTL override end must be greater than the CTL start offset.";
+        return false;
+    }
+    if (allowedWaveEnd <= allocation.waveStartOffset) {
+        error = "TBL override end must be greater than the TBL start offset.";
+        return false;
+    }
+    if (allowedControlEnd > rom.z64.size() || allowedWaveEnd > rom.z64.size()) {
+        error = "CTL/TBL override end must be inside the current ROM file.";
+        return false;
+    }
+
+    const bool force = options && options->enableSizeOverride && options->forceNonBlankOverride;
+    if (!ValidateBlankExtension(rom, allocation.normalControlEndOffset, allowedControlEnd, force, "CTL", error)) {
+        return false;
+    }
+    if (!ValidateBlankExtension(rom, allocation.normalWaveEndOffset, allowedWaveEnd, force, "TBL", error)) {
+        return false;
+    }
+    return true;
 }
 
 } // namespace
 
 uint32_t SoundRecord::decodedSampleCount() const {
     return (encodedBytes / 9U) * 16U;
+}
+
+uint32_t SoundRecord::slotCapacityBytes() const {
+    return originalEncodedBytes != 0 ? originalEncodedBytes : encodedBytes;
+}
+
+uint32_t BankAllocation::normalControlCapacityBytes() const {
+    return normalControlEndOffset > controlStartOffset
+        ? normalControlEndOffset - controlStartOffset
+        : 0;
+}
+
+uint32_t BankAllocation::normalWaveCapacityBytes() const {
+    return normalWaveEndOffset > waveStartOffset
+        ? normalWaveEndOffset - waveStartOffset
+        : 0;
 }
 
 bool LabelDatabase::loadCsv(const std::filesystem::path& path, std::string* error) {
@@ -399,10 +613,11 @@ const GameProfile& WrestleMania2000Profile() {
         "NWXE",
         "WWF WrestleMania 2000 (USA)",
         "",
+        28800,
         {
-            {0, 0x0119EA90, 0x011A0C20, "Instruments and miscellaneous sounds"},
-            {1, 0x012B34E0, 0x012B9680, "Game sounds and commentary"},
-            {2, 0x014407C0, 0x01442E20, "Entrance themes"},
+            {0, 0x0119EA90, 0x011A0C20, 0x00000000, "Instruments and miscellaneous sounds"},
+            {1, 0x012B34E0, 0x012B9680, 0x012B1EB0, "Game sounds and commentary"},
+            {2, 0x014407C0, 0x01442E20, 0x0143FD70, "Entrance themes"},
         },
     };
     return profile;
@@ -414,15 +629,16 @@ const GameProfile& VirtualProWrestling2Profile() {
         "NA2J",
         "Virtual Pro-Wrestling 2: Oudou Keishou (Japan)",
         "82dd25a044689eab57ab362fe10c0da6388c217a",
+        28800,
         {
-            {0, 0x0133AC80, 0x0133CE10, "Musical sounds and effects"},
-            {1, 0x0144FD30, 0x01454C20, "Game sounds"},
-            {2, 0x0156EA30, 0x0156F2E0, "Streamed entrance themes"},
-            {3, 0x01C98A10, 0x01C9C700, "Announcer voices 1"},
-            {4, 0x01D0C170, 0x01D0FB10, "Announcer voices 2"},
-            {5, 0x01E487B0, 0x01E49FB0, "Announcer voices 3"},
-            {6, 0x01E90700, 0x01E930D0, "Wrestler voices A"},
-            {7, 0x01EDCAE0, 0x01EDF4B0, "Wrestler voices B"},
+            {0, 0x0133AC80, 0x0133CE10, 0x00000000, "Musical sounds and effects"},
+            {1, 0x0144FD30, 0x01454C20, 0x0144E0A0, "Game sounds"},
+            {2, 0x0156EA30, 0x0156F2E0, 0x0156E7D0, "Streamed entrance themes"},
+            {3, 0x01C98A10, 0x01C9C700, 0x01C97400, "Announcer voices 1"},
+            {4, 0x01D0C170, 0x01D0FB10, 0x01D0AC40, "Announcer voices 2"},
+            {5, 0x01E487B0, 0x01E49FB0, 0x01E47EF0, "Announcer voices 3"},
+            {6, 0x01E90700, 0x01E930D0, 0x01E90030, "Wrestler voices A"},
+            {7, 0x01EDCAE0, 0x01EDF4B0, 0x01EDC410, "Wrestler voices B"},
         },
     };
     return profile;
@@ -499,18 +715,32 @@ bool ParseAkiBanks(LoadedRom& rom, const LabelDatabase* labels, std::string& err
                 return false;
             }
             const uint32_t count = ReadBe32(rom.z64, bank.controlOffset + 0x20);
+            const uint32_t tuningTableRelative = ReadBe32(rom.z64, bank.controlOffset + 0x24);
+            const uint32_t tuningTableEndRelative = ReadBe32(rom.z64, bank.controlOffset + 0x28);
             const uint32_t recordTableRelative = ReadBe32(rom.z64, bank.controlOffset + 0x2C);
             if (count == 0 || count > 0x10000) {
                 error = "Invalid sound count in bank " + Hex4(bank.bankId) + ".";
                 rom.sounds.clear();
                 return false;
             }
-            const uint64_t pointerTableEnd = static_cast<uint64_t>(bank.controlOffset) + recordTableRelative + static_cast<uint64_t>(count) * 4;
+            const uint64_t pointerTableEnd =
+                static_cast<uint64_t>(bank.controlOffset) +
+                recordTableRelative +
+                static_cast<uint64_t>(count) * 4;
             if (pointerTableEnd > rom.z64.size()) {
                 error = "Bank " + Hex4(bank.bankId) + " record table is outside the ROM.";
                 rom.sounds.clear();
                 return false;
             }
+
+            const bool hasTuningTable =
+                tuningTableRelative != 0 &&
+                tuningTableRelative <= tuningTableEndRelative &&
+                static_cast<uint64_t>(tuningTableRelative) + count <=
+                    tuningTableEndRelative &&
+                static_cast<uint64_t>(bank.controlOffset) +
+                        tuningTableRelative + count <=
+                    rom.z64.size();
 
             for (uint32_t id = 0; id < count; ++id) {
                 const uint32_t recordRelative = ReadBe32(rom.z64, bank.controlOffset + recordTableRelative + id * 4);
@@ -531,6 +761,7 @@ bool ParseAkiBanks(LoadedRom& rom, const LabelDatabase* labels, std::string& err
                 const uint32_t relativeWave = ReadBe32(rom.z64, recordOffset);
                 sound.waveDataOffset = bank.waveOffset + relativeWave;
                 sound.encodedBytes = ReadBe32(rom.z64, recordOffset + 4);
+                sound.originalEncodedBytes = sound.encodedBytes;
 
                 const uint32_t loopRelative = ReadBe32(rom.z64, recordOffset + 0x0C);
                 if (loopRelative != 0) {
@@ -553,6 +784,14 @@ bool ParseAkiBanks(LoadedRom& rom, const LabelDatabase* labels, std::string& err
                 }
                 sound.predictorOrder = ReadBe32(rom.z64, static_cast<size_t>(bookOffset));
                 sound.predictorCount = ReadBe32(rom.z64, static_cast<size_t>(bookOffset) + 4);
+                if (hasTuningTable) {
+                    const uint8_t rawTune =
+                        rom.z64[bank.controlOffset + tuningTableRelative + id];
+                    sound.coarseTuneSemitones =
+                        rawTune < 0x80
+                            ? static_cast<int16_t>(rawTune)
+                            : static_cast<int16_t>(static_cast<int>(rawTune) - 256);
+                }
 
                 const uint64_t bookValues = static_cast<uint64_t>(sound.predictorOrder) * sound.predictorCount * 8;
                 const uint64_t bookEnd = bookOffset + 8 + bookValues * 2;
@@ -588,21 +827,89 @@ void ApplyProfileRateRules(LoadedRom& rom) {
     if (!rom.profile) return;
 
     if (rom.profile->id == GameId::VirtualProWrestling2) {
+        // Apply bank-wide rates from the AJ World reference before adding ROM evidence.
         for (auto& sound : rom.sounds) {
             if (sound.label.rate.primaryHz) continue;
             if (sound.bankId == 2) {
                 sound.label.rate.primaryHz = 22050;
                 sound.label.rate.confidence = RateConfidence::ConfirmedReference;
-                sound.label.rate.method = "VPW2 bank 02 reference rate";
+                sound.label.rate.method = "AJ World VPW2 Bank 02 reference";
             } else if (sound.bankId >= 3 && sound.bankId <= 5) {
                 sound.label.rate.primaryHz = 7000;
                 sound.label.rate.confidence = RateConfidence::ReferenceEstimate;
-                sound.label.rate.method = "VPW2 announcer-bank estimate";
-                sound.label.rate.note = "The original reference labels these banks as 7000 Hz with uncertainty.";
+                sound.label.rate.method = "AJ World VPW2 announcer-bank estimate";
+                sound.label.rate.note =
+                    "The original reference labels these banks as 7000 Hz with uncertainty.";
             } else if (sound.bankId == 6 || sound.bankId == 7) {
                 sound.label.rate.primaryHz = 11025;
                 sound.label.rate.confidence = RateConfidence::ConfirmedReference;
-                sound.label.rate.method = "VPW2 wrestler-voice bank reference rate";
+                sound.label.rate.method = "AJ World VPW2 wrestler-voice bank reference";
+            }
+        }
+
+        for (const auto& bank : rom.profile->banks) {
+            if (bank.sequenceObjectOffset == 0) continue;
+
+            uint32_t bankSoundCount = 0;
+            for (const auto& sound : rom.sounds) {
+                if (sound.bankId == bank.bankId) {
+                    bankSoundCount =
+                        std::max<uint32_t>(bankSoundCount, sound.soundId + 1);
+                }
+            }
+            if (bankSoundCount == 0) continue;
+
+            const auto pitches =
+                TraceAkiBankPitchKeys(rom, bank, bankSoundCount);
+            for (auto& sound : rom.sounds) {
+                if (sound.bankId != bank.bankId) continue;
+                const auto pitchIt = pitches.find(sound.soundId);
+                if (pitchIt == pitches.end() || pitchIt->second.empty()) continue;
+
+                sound.pitchKeys = pitchIt->second;
+                std::vector<uint32_t> derived;
+                for (const uint8_t key : sound.pitchKeys) {
+                    const uint32_t rate = AkiPlaybackRateFromPitch(
+                        rom.profile->mixerRateHz,
+                        key,
+                        sound.coarseTuneSemitones);
+                    if (rate != 0 &&
+                        std::find(derived.begin(), derived.end(), rate) ==
+                            derived.end()) {
+                        derived.push_back(rate);
+                    }
+                }
+                if (derived.empty()) continue;
+
+                if (sound.label.rate.confidence ==
+                        RateConfidence::ConfirmedReference &&
+                    sound.label.rate.primaryHz) {
+                    for (const uint32_t rate : derived) {
+                        AddAlternateUnique(sound.label.rate, rate);
+                    }
+                    sound.label.rate.note +=
+                        (sound.label.rate.note.empty() ? "" : " ") +
+                        std::string(
+                            "ROM playback equivalent from the SFX pitch key "
+                            "and per-wave coarse tuning: ") +
+                        std::to_string(derived.front()) + " Hz.";
+                } else {
+                    const auto oldEstimate = sound.label.rate.primaryHz;
+                    sound.label.rate.primaryHz = derived.front();
+                    sound.label.rate.alternateHz.clear();
+                    for (size_t i = 1; i < derived.size(); ++i) {
+                        AddAlternateUnique(sound.label.rate, derived[i]);
+                    }
+                    sound.label.rate.confidence = RateConfidence::RomDerived;
+                    sound.label.rate.method =
+                        "VPW2 SFX script + per-wave coarse tuning";
+                    if (oldEstimate && *oldEstimate != derived.front()) {
+                        sound.label.rate.note +=
+                            (sound.label.rate.note.empty() ? "" : " ") +
+                            std::string("Reference estimate was ") +
+                            std::to_string(*oldEstimate) + " Hz.";
+                    }
+                }
             }
         }
         return;
@@ -621,6 +928,7 @@ void ApplyProfileRateRules(LoadedRom& rom) {
             const auto it = pitches.find(sound.soundId);
             if (it == pitches.end() || it->second.empty()) continue;
 
+            sound.pitchKeys = it->second;
             std::vector<uint32_t> derived;
             for (const uint8_t key : it->second) {
                 const uint32_t rate = Wm2kRateFromPitch(key);
@@ -647,6 +955,17 @@ void ApplyProfileRateRules(LoadedRom& rom) {
             }
         }
     }
+}
+
+bool GetBankAllocation(const LoadedRom& rom, uint16_t bankId, BankAllocation& allocation, std::string& error) {
+    error.clear();
+    const BankDefinition* bank = FindBankDefinition(rom, bankId);
+    if (!bank) {
+        error = "Unknown bank " + Hex4(bankId) + ".";
+        allocation = {};
+        return false;
+    }
+    return ComputeBankAllocation(rom, *bank, allocation, error);
 }
 
 std::vector<int16_t> DecodeSelectedSound(const LoadedRom& rom, const SoundRecord& sound, std::string& error) {
@@ -716,6 +1035,528 @@ std::vector<int16_t> DecodeSelectedSound(const LoadedRom& rom, const SoundRecord
     return output;
 }
 
+
+bool ReadPcm16Wav(const std::filesystem::path& path,
+                  WavPcm16& wav,
+                  std::string& error) {
+    error.clear();
+    wav = {};
+
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        error = "Could not open WAV file: " + path.string();
+        return false;
+    }
+    input.seekg(0, std::ios::end);
+    const std::streamoff length = input.tellg();
+    if (length < 44 || length > static_cast<std::streamoff>(std::numeric_limits<uint32_t>::max())) {
+        error = "The WAV file has an invalid or unsupported size.";
+        return false;
+    }
+    input.seekg(0, std::ios::beg);
+    std::vector<uint8_t> bytes(static_cast<size_t>(length));
+    input.read(reinterpret_cast<char*>(bytes.data()), length);
+    if (!input) {
+        error = "Failed while reading the WAV file.";
+        return false;
+    }
+
+    if (std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
+        std::memcmp(bytes.data() + 8, "WAVE", 4) != 0) {
+        error = "The selected file is not a RIFF/WAVE file.";
+        return false;
+    }
+
+    size_t fmtOffset = 0;
+    uint32_t fmtSize = 0;
+    size_t dataOffset = 0;
+    uint32_t dataSize = 0;
+    size_t position = 12;
+    while (position + 8 <= bytes.size()) {
+        const uint32_t chunkSize = ReadLe32(bytes, position + 4);
+        const size_t payload = position + 8;
+        const uint64_t chunkEnd = static_cast<uint64_t>(payload) + chunkSize;
+        if (chunkEnd > bytes.size()) {
+            error = "The WAV file contains a truncated chunk.";
+            return false;
+        }
+        if (std::memcmp(bytes.data() + position, "fmt ", 4) == 0) {
+            fmtOffset = payload;
+            fmtSize = chunkSize;
+        } else if (std::memcmp(bytes.data() + position, "data", 4) == 0) {
+            dataOffset = payload;
+            dataSize = chunkSize;
+        }
+        position = static_cast<size_t>(chunkEnd + (chunkSize & 1U));
+    }
+
+    if (fmtOffset == 0 || fmtSize < 16 || dataOffset == 0) {
+        error = "The WAV file is missing a valid fmt or data chunk.";
+        return false;
+    }
+
+    const uint16_t format = ReadLe16(bytes, fmtOffset);
+    const uint16_t channels = ReadLe16(bytes, fmtOffset + 2);
+    const uint32_t sampleRate = ReadLe32(bytes, fmtOffset + 4);
+    const uint16_t blockAlign = ReadLe16(bytes, fmtOffset + 12);
+    const uint16_t bitsPerSample = ReadLe16(bytes, fmtOffset + 14);
+
+    if (format != 1) {
+        error = "Only uncompressed integer PCM WAV files are supported.";
+        return false;
+    }
+    if (channels != 1 && channels != 2) {
+        error = "Only mono or stereo WAV files are supported.";
+        return false;
+    }
+    if (bitsPerSample != 16 || blockAlign != channels * 2U) {
+        error = "Version 0.3 imports 16-bit PCM WAV files only.";
+        return false;
+    }
+    if (sampleRate == 0) {
+        error = "The WAV file declares a zero sample rate.";
+        return false;
+    }
+    if (dataSize % blockAlign != 0) {
+        error = "The WAV data size is not aligned to complete PCM frames.";
+        return false;
+    }
+
+    const size_t frames = dataSize / blockAlign;
+    if (frames == 0) {
+        error = "The WAV file contains no PCM samples.";
+        return false;
+    }
+    wav.sampleRate = sampleRate;
+    wav.sourceChannels = channels;
+    wav.monoSamples.reserve(frames);
+    for (size_t frame = 0; frame < frames; ++frame) {
+        const size_t sampleOffset = dataOffset + frame * blockAlign;
+        const int16_t left = static_cast<int16_t>(ReadLe16(bytes, sampleOffset));
+        if (channels == 1) {
+            wav.monoSamples.push_back(left);
+        } else {
+            const int16_t right = static_cast<int16_t>(ReadLe16(bytes, sampleOffset + 2));
+            const int32_t mixed = (static_cast<int32_t>(left) +
+                                   static_cast<int32_t>(right)) / 2;
+            wav.monoSamples.push_back(static_cast<int16_t>(mixed));
+        }
+    }
+    return true;
+}
+
+bool EncodePcmWithOriginalBook(const SoundRecord& sound,
+                               const std::vector<int16_t>& samples,
+                               std::vector<uint8_t>& encoded,
+                               uint32_t& paddedSamples,
+                               std::string& error) {
+    error.clear();
+    encoded.clear();
+    paddedSamples = 0;
+
+    if (samples.empty()) {
+        error = "The replacement waveform contains no samples.";
+        return false;
+    }
+    if (sound.predictorOrder != 2) {
+        error = "Replacement currently supports standard order-2 Nintendo VADPCM only.";
+        return false;
+    }
+    if (sound.predictorCount == 0 || sound.predictorCount > 16 ||
+        sound.predictorBook.size() <
+            static_cast<size_t>(sound.predictorCount) * 16U) {
+        error = "The selected sound has an unsupported predictor book.";
+        return false;
+    }
+    const uint64_t frameCount64 =
+        (static_cast<uint64_t>(samples.size()) + 15U) / 16U;
+    if (frameCount64 > std::numeric_limits<uint32_t>::max() / 9U) {
+        error = "The replacement waveform is too large.";
+        return false;
+    }
+    const uint32_t frameCount = static_cast<uint32_t>(frameCount64);
+    paddedSamples = frameCount * 16U;
+    encoded.reserve(static_cast<size_t>(frameCount) * 9U);
+
+    int32_t historyMostRecent = 0;
+    int32_t historySecond = 0;
+
+    for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
+        std::array<int16_t, 16> target{};
+        for (size_t i = 0; i < target.size(); ++i) {
+            const uint64_t sourceIndex =
+                static_cast<uint64_t>(frameIndex) * 16U + i;
+            if (sourceIndex < samples.size()) {
+                target[i] = samples[static_cast<size_t>(sourceIndex)];
+            }
+        }
+
+        long double bestError =
+            std::numeric_limits<long double>::infinity();
+        std::array<uint8_t, 9> bestBytes{};
+        int32_t bestHistoryMostRecent = historyMostRecent;
+        int32_t bestHistorySecond = historySecond;
+
+        for (uint32_t predictor = 0;
+             predictor < sound.predictorCount;
+             ++predictor) {
+            const size_t bookBase = static_cast<size_t>(predictor) * 16U;
+            const int16_t* first = sound.predictorBook.data() + bookBase;
+            const int16_t* second = sound.predictorBook.data() + bookBase + 8U;
+
+            for (uint32_t shift = 0; shift <= 12; ++shift) {
+                const int32_t scale = 1 << shift;
+                int32_t candidateMostRecent = historyMostRecent;
+                int32_t candidateSecond = historySecond;
+                std::array<int32_t, 16> residuals{};
+                std::array<int8_t, 16> nibbles{};
+                long double squaredError = 0.0L;
+
+                for (int group = 0; group < 2; ++group) {
+                    std::array<int16_t, 8> reconstructed{};
+                    const int base = group * 8;
+                    for (int i = 0; i < 8; ++i) {
+                        int64_t accumulator =
+                            static_cast<int64_t>(first[i]) *
+                                candidateSecond +
+                            static_cast<int64_t>(second[i]) *
+                                candidateMostRecent;
+                        for (int j = 0; j < i; ++j) {
+                            accumulator +=
+                                static_cast<int64_t>(
+                                    second[i - j - 1]) *
+                                residuals[base + j];
+                        }
+                        const int32_t predicted =
+                            static_cast<int32_t>(accumulator >> 11);
+                        const int64_t difference =
+                            static_cast<int64_t>(target[base + i]) -
+                            predicted;
+
+                        int64_t quantized = 0;
+                        if (difference >= 0) {
+                            quantized =
+                                (difference + scale / 2) / scale;
+                        } else {
+                            quantized =
+                                -((-difference + scale / 2) / scale);
+                        }
+                        quantized =
+                            std::clamp<int64_t>(quantized, -8, 7);
+                        nibbles[base + i] =
+                            static_cast<int8_t>(quantized);
+                        residuals[base + i] =
+                            static_cast<int32_t>(quantized) * scale;
+
+                        reconstructed[i] = Clamp16(
+                            predicted + residuals[base + i]);
+                        const int64_t errorValue =
+                            static_cast<int64_t>(target[base + i]) -
+                            reconstructed[i];
+                        squaredError +=
+                            static_cast<long double>(errorValue) *
+                            static_cast<long double>(errorValue);
+                    }
+                    candidateSecond = reconstructed[6];
+                    candidateMostRecent = reconstructed[7];
+                }
+
+                if (squaredError < bestError) {
+                    bestError = squaredError;
+                    bestBytes[0] = static_cast<uint8_t>(
+                        (shift << 4) | predictor);
+                    for (int byteIndex = 0; byteIndex < 8; ++byteIndex) {
+                        const uint8_t high = static_cast<uint8_t>(
+                            nibbles[byteIndex * 2] & 0x0F);
+                        const uint8_t low = static_cast<uint8_t>(
+                            nibbles[byteIndex * 2 + 1] & 0x0F);
+                        bestBytes[1 + byteIndex] =
+                            static_cast<uint8_t>((high << 4) | low);
+                    }
+                    bestHistorySecond = candidateSecond;
+                    bestHistoryMostRecent = candidateMostRecent;
+                }
+            }
+        }
+
+        encoded.insert(encoded.end(), bestBytes.begin(), bestBytes.end());
+        historySecond = bestHistorySecond;
+        historyMostRecent = bestHistoryMostRecent;
+    }
+
+    return true;
+}
+
+bool ReplaceSoundPcm(LoadedRom& rom,
+                     SoundRecord& sound,
+                     const WavPcm16& wav,
+                     ReplacementResult& result,
+                     std::string& error) {
+    BankWriteOptions options;
+    return ReplaceSoundPcm(rom, sound, wav, options, result, error);
+}
+
+bool ReplaceSoundPcm(LoadedRom& rom,
+                     SoundRecord& sound,
+                     const WavPcm16& wav,
+                     const BankWriteOptions& options,
+                     ReplacementResult& result,
+                     std::string& error) {
+    error.clear();
+    result = {};
+
+    if (sound.loopStart != 0 || sound.loopEnd != 0) {
+        error =
+            "Looped sounds are blocked in version 0.4 because their ADPCM "
+            "loop-state history must also be rebuilt.";
+        return false;
+    }
+
+    std::vector<uint8_t> encoded;
+    uint32_t paddedSamples = 0;
+    if (!EncodePcmWithOriginalBook(
+            sound, wav.monoSamples, encoded, paddedSamples, error)) {
+        return false;
+    }
+
+    const BankDefinition* bank = FindBankDefinition(rom, sound.bankId);
+    if (!bank) {
+        error = "Could not locate the selected sound's bank definition.";
+        return false;
+    }
+
+    BankAllocation allocation;
+    if (!ComputeBankAllocation(rom, *bank, allocation, error)) return false;
+
+    uint32_t allowedControlEnd = 0;
+    uint32_t allowedWaveEnd = 0;
+    bool overrideUsed = false;
+    if (!ResolveBankWriteLimits(rom, allocation, &options,
+                                allowedControlEnd, allowedWaveEnd,
+                                overrideUsed, error)) {
+        return false;
+    }
+
+    const uint32_t normalTblCapacity = allocation.normalWaveCapacityBytes();
+    const uint32_t allowedTblCapacity = allowedWaveEnd - allocation.waveStartOffset;
+
+    size_t selectedIndex = std::numeric_limits<size_t>::max();
+    for (size_t i = 0; i < rom.sounds.size(); ++i) {
+        if (&rom.sounds[i] == &sound) {
+            selectedIndex = i;
+            break;
+        }
+    }
+    if (selectedIndex == std::numeric_limits<size_t>::max()) {
+        error = "The selected sound is not part of the loaded ROM state.";
+        return false;
+    }
+
+    std::vector<size_t> bankIndices;
+    for (size_t i = 0; i < rom.sounds.size(); ++i) {
+        if (rom.sounds[i].bankId == sound.bankId) bankIndices.push_back(i);
+    }
+    std::sort(bankIndices.begin(), bankIndices.end(),
+              [&](size_t lhs, size_t rhs) {
+                  return rom.sounds[lhs].soundId < rom.sounds[rhs].soundId;
+              });
+
+    if (bankIndices.empty()) {
+        error = "The selected bank contains no sounds.";
+        return false;
+    }
+
+    std::map<size_t, std::vector<uint8_t>> waveBytes;
+    uint32_t initialRelativeOffset = std::numeric_limits<uint32_t>::max();
+    for (const size_t index : bankIndices) {
+        const auto& item = rom.sounds[index];
+        if (item.waveDataOffset < allocation.waveStartOffset) {
+            error = "Bank " + Hex4(sound.bankId) + " sound " + Hex4(item.soundId) +
+                    " has a wave offset before the bank TBL start.";
+            return false;
+        }
+        const uint32_t relative = item.waveDataOffset - allocation.waveStartOffset;
+        initialRelativeOffset = std::min(initialRelativeOffset, relative);
+
+        if (index == selectedIndex) {
+            waveBytes[index] = encoded;
+            continue;
+        }
+
+        if (static_cast<uint64_t>(item.waveDataOffset) + item.encodedBytes > rom.z64.size()) {
+            error = "Bank " + Hex4(sound.bankId) + " sound " + Hex4(item.soundId) +
+                    " lies outside the ROM and cannot be repacked.";
+            return false;
+        }
+        const auto begin = rom.z64.begin() + static_cast<std::ptrdiff_t>(item.waveDataOffset);
+        waveBytes[index] = std::vector<uint8_t>(begin,
+            begin + static_cast<std::ptrdiff_t>(item.encodedBytes));
+    }
+
+    if (initialRelativeOffset == std::numeric_limits<uint32_t>::max()) initialRelativeOffset = 0;
+    initialRelativeOffset = Align16(initialRelativeOffset);
+
+    std::vector<uint8_t> rebuiltTbl(static_cast<size_t>(initialRelativeOffset), 0);
+    std::map<size_t, uint32_t> newRelativeOffsets;
+    for (const size_t index : bankIndices) {
+        const size_t aligned = Align16Size(rebuiltTbl.size());
+        if (aligned > rebuiltTbl.size()) rebuiltTbl.resize(aligned, 0);
+        if (rebuiltTbl.size() > std::numeric_limits<uint32_t>::max()) {
+            error = "The rebuilt TBL is too large.";
+            return false;
+        }
+        newRelativeOffsets[index] = static_cast<uint32_t>(rebuiltTbl.size());
+        const auto& bytes = waveBytes[index];
+        rebuiltTbl.insert(rebuiltTbl.end(), bytes.begin(), bytes.end());
+    }
+
+    const size_t finalAligned = Align16Size(rebuiltTbl.size());
+    if (finalAligned > rebuiltTbl.size()) rebuiltTbl.resize(finalAligned, 0);
+
+    result.inputSampleRate = wav.sampleRate;
+    result.inputSamples = static_cast<uint32_t>(wav.monoSamples.size());
+    result.paddedSamples = paddedSamples;
+    result.encodedBytes = static_cast<uint32_t>(encoded.size());
+    result.slotCapacityBytes = sound.slotCapacityBytes();
+    result.rebuiltTblBytes = static_cast<uint32_t>(rebuiltTbl.size());
+    result.normalTblCapacityBytes = normalTblCapacity;
+    result.allowedTblCapacityBytes = allowedTblCapacity;
+    result.normalTblEndOffset = allocation.normalWaveEndOffset;
+    result.allowedTblEndOffset = allowedWaveEnd;
+    result.bankRepacked = true;
+    result.sizeOverrideUsed = overrideUsed;
+
+    if (rebuiltTbl.size() > allowedTblCapacity) {
+        const uint64_t minimumEnd = static_cast<uint64_t>(allocation.waveStartOffset) + rebuiltTbl.size();
+        const uint32_t suggestedEnd = Align16(static_cast<uint32_t>(std::min<uint64_t>(minimumEnd, std::numeric_limits<uint32_t>::max())));
+        std::ostringstream out;
+        out << "The rebuilt Bank " << Hex4(sound.bankId) << " TBL is too large by 0x"
+            << std::uppercase << std::hex << std::setfill('0') << std::setw(8)
+            << static_cast<uint32_t>(rebuiltTbl.size() - allowedTblCapacity)
+            << " bytes.\n\nNormal TBL end: 0x" << Hex8(allocation.normalWaveEndOffset)
+            << "\nAllowed TBL end: 0x" << Hex8(allowedWaveEnd)
+            << "\nMinimum required end: 0x" << Hex8(static_cast<uint32_t>(minimumEnd))
+            << "\nSuggested aligned TBL override end: 0x" << Hex8(suggestedEnd)
+            << "\n\nEnable Expert override and enter that TBL end only if you have verified the range is free.";
+        error = out.str();
+        return false;
+    }
+
+    if (rebuiltTbl.empty()) {
+        error = "The rebuilt TBL is empty.";
+        return false;
+    }
+    if (static_cast<uint64_t>(allocation.waveStartOffset) + rebuiltTbl.size() > rom.z64.size()) {
+        error = "The rebuilt TBL would write outside the ROM.";
+        return false;
+    }
+
+    // Match N64 Sound Tool's practical model: rebuild the bank-local TBL,
+    // rewrite every wave offset/length in the existing CTL, then inject the
+    // rebuilt TBL back into the bank's allocated ROM range.
+    auto fillBegin = rom.z64.begin() + static_cast<std::ptrdiff_t>(allocation.waveStartOffset);
+    auto fillEnd = rom.z64.begin() + static_cast<std::ptrdiff_t>(allowedWaveEnd);
+    std::fill(fillBegin, fillEnd, 0);
+    std::copy(rebuiltTbl.begin(), rebuiltTbl.end(), fillBegin);
+
+    for (const size_t index : bankIndices) {
+        auto& item = rom.sounds[index];
+        const uint32_t relative = newRelativeOffsets[index];
+        const uint32_t length = static_cast<uint32_t>(waveBytes[index].size());
+        if (item.controlRecordOffset + 8 > rom.z64.size()) {
+            error = "A control record lies outside the ROM while writing the rebuilt bank.";
+            return false;
+        }
+        WriteBe32(rom.z64, item.controlRecordOffset, relative);
+        WriteBe32(rom.z64, item.controlRecordOffset + 4, length);
+        item.waveDataOffset = allocation.waveStartOffset + relative;
+        item.encodedBytes = length;
+    }
+
+    sound.replacementEncoded = std::move(encoded);
+    sound.replacementSampleRate = wav.sampleRate;
+    sound.replacementPcmSamples = static_cast<uint32_t>(wav.monoSamples.size());
+    sound.modified = true;
+    return true;
+}
+
+bool RepairN64Crc6102(std::vector<uint8_t>& z64,
+                      uint32_t& crc1,
+                      uint32_t& crc2,
+                      std::string& error) {
+    error.clear();
+    crc1 = 0;
+    crc2 = 0;
+    if (z64.size() < 0x101000) {
+        error =
+            "The ROM is too small for the standard N64 checksum region.";
+        return false;
+    }
+
+    constexpr uint32_t seed = 0xF8CA4DDCU;
+    uint32_t t1 = seed;
+    uint32_t t2 = seed;
+    uint32_t t3 = seed;
+    uint32_t t4 = seed;
+    uint32_t t5 = seed;
+    uint32_t t6 = seed;
+
+    try {
+        for (size_t offset = 0x1000;
+             offset < 0x101000;
+             offset += 4) {
+            const uint32_t value = ReadBe32(z64, offset);
+            const uint32_t sum = t6 + value;
+            if (sum < t6) ++t4;
+            t6 = sum;
+            t3 ^= value;
+            const uint32_t rotated =
+                RotateLeft32(value, value & 0x1FU);
+            t5 += rotated;
+            if (t2 > value) {
+                t2 ^= rotated;
+            } else {
+                t2 ^= t6 ^ value;
+            }
+            t1 += t5 ^ value;
+        }
+
+        crc1 = t6 ^ t4 ^ t3;
+        crc2 = t5 ^ t2 ^ t1;
+        WriteBe32(z64, 0x10, crc1);
+        WriteBe32(z64, 0x14, crc2);
+    } catch (const std::exception& ex) {
+        error = std::string("N64 checksum repair failed: ") + ex.what();
+        return false;
+    }
+    return true;
+}
+
+bool SaveRomZ64(LoadedRom& rom,
+                const std::filesystem::path& path,
+                uint32_t& crc1,
+                uint32_t& crc2,
+                std::string& error) {
+    if (!RepairN64Crc6102(rom.z64, crc1, crc2, error)) {
+        return false;
+    }
+
+    std::ofstream output(path, std::ios::binary);
+    if (!output) {
+        error = "Could not create output ROM: " + path.string();
+        return false;
+    }
+    output.write(
+        reinterpret_cast<const char*>(rom.z64.data()),
+        static_cast<std::streamsize>(rom.z64.size()));
+    if (!output) {
+        error = "Failed while writing the output ROM.";
+        return false;
+    }
+    rom.sha1 = Sha1Hex(rom.z64);
+    return true;
+}
+
 bool WriteMonoPcm16Wav(const std::filesystem::path& path,
                        const std::vector<int16_t>& samples,
                        uint32_t sampleRate,
@@ -776,13 +1617,22 @@ bool ExportMetadataCsv(const LoadedRom& rom,
         error = "Could not create CSV file: " + path.string();
         return false;
     }
-    out << "bank,id,name,rate_hz,confidence,method,alternate_rates,encoded_bytes,decoded_samples,control_record,wave_data,loop_start,loop_end,notes\r\n";
+    out << "bank,id,name,rate_hz,confidence,method,alternate_rates,coarse_tune_semitones,pitch_keys,encoded_bytes,decoded_samples,control_record,wave_data,loop_start,loop_end,notes\r\n";
     for (const auto& sound : rom.sounds) {
         std::ostringstream alternates;
         for (size_t i = 0; i < sound.label.rate.alternateHz.size(); ++i) {
             if (i) alternates << ';';
             alternates << sound.label.rate.alternateHz[i];
         }
+        std::ostringstream pitchKeys;
+        for (size_t i = 0; i < sound.pitchKeys.size(); ++i) {
+            if (i) pitchKeys << ' ';
+            pitchKeys << "0x" << std::uppercase << std::hex
+                      << std::setw(2) << std::setfill('0')
+                      << static_cast<unsigned>(sound.pitchKeys[i])
+                      << std::dec;
+        }
+
         out << Hex4(sound.bankId) << ','
             << Hex4(sound.soundId) << ','
             << CsvEscape(sound.label.name) << ',';
@@ -790,6 +1640,8 @@ bool ExportMetadataCsv(const LoadedRom& rom,
         out << ',' << CsvEscape(RateConfidenceText(sound.label.rate.confidence))
             << ',' << CsvEscape(sound.label.rate.method)
             << ',' << CsvEscape(alternates.str())
+            << ',' << sound.coarseTuneSemitones
+            << ',' << CsvEscape(pitchKeys.str())
             << ',' << sound.encodedBytes
             << ',' << sound.decodedSampleCount()
             << ",0x" << Hex8(sound.controlRecordOffset)

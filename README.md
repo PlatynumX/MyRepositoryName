@@ -1,124 +1,104 @@
-# AKI Sound Studio 0.1
+# AKI Sound Studio 0.4.0
 
-A Windows-only sound-bank browser focused on the Nintendo 64 AKI wrestling games.
-The first milestone supports:
+Windows-only sound-bank editor for the Nintendo 64 AKI wrestling games.
 
-- **WWF WrestleMania 2000 (USA)** — game code `NWXE`
-- **Virtual Pro-Wrestling 2: Oudou Keishou (Japan)** — game code `NA2J`
+Current supported ROMs:
 
-This is deliberately not a generic N64 sound utility. The codebase is organized around
-AKI's `N64 PtrTablesV2` banks, AKI game profiles, AKI sound labels, and game-specific
-sample-rate evidence.
+- **WWF WrestleMania 2000 (USA)** — `NWXE`
+- **Virtual Pro-Wrestling 2: Oudou Keishou (Japan)** — `NA2J`
 
-## What version 0.1 does
+The project intentionally supports only AKI's sound-bank formats and workflows.
 
-- Opens `.z64`, `.v64`, `.n64`, `.rom`, and ROM backup files.
-- Normalizes byte order internally to big-endian `.z64` format.
-- Automatically detects `NWXE` and `NA2J` from the ROM header.
-- Loads the correct built-in bank map for the detected game.
-- Parses all AKI `N64 PtrTablesV2` waveform records.
-- Displays bank, sound ID, label, rate, confidence, encoded size, and decoded sample count.
-- Searches and filters the sound list.
-- Shows the ROM offsets, loop metadata, predictor-book metadata, and rate-detection evidence.
-- Decodes standard Nintendo order-2 VADPCM.
-- Plays a selected sound through Windows.
-- Exports a selected sound as mono 16-bit PCM WAV.
-- Allows manual sample-rate override before playback or export.
-- Exports a complete CSV sound report.
+## Version 0.4 editing milestone
 
-## Sample-rate confidence
+Version 0.4 replaces the old per-sound slot limit with the same bank-local model used by N64 Sound Tool:
 
-AKI waveform records do not contain a simple WAV-style Hz field. The application keeps
-rate evidence explicit instead of presenting every value as equally certain:
+- Imports uncompressed **16-bit PCM WAV** files.
+- Accepts mono WAV directly and downmixes stereo WAV to mono.
+- Encodes PCM to Nintendo order-2 VADPCM using the selected sound's original predictor book.
+- Replaces the selected sound in memory.
+- Rebuilds the whole AKI bank TBL locally.
+- Recalculates every wave offset and encoded-length field in that bank.
+- Allows larger replacements when the rebuilt TBL still fits the bank's original allocation.
+- Saves a new big-endian `.z64`.
+- Repairs N64 `CRC1` and `CRC2` using the CIC-6102 calculation used by VPW2 and WM2000.
+- Warns before closing with unsaved replacements.
+- Marks modified sounds in the list and displays imported WAV details.
 
-- **Confirmed reference** — an exact value documented in the supplied AKI sound references.
-- **ROM-derived** — reconstructed from an AKI SFX selector/pitch trace or bank tuning rule.
-- **Reference estimate** — the source list itself marks the value as uncertain.
-- **Unknown** — the original rate cannot be uniquely established yet.
+This means the selected replacement no longer needs to fit the original sample's exact slot. The rebuilt bank only needs to fit the bank TBL allocation.
 
-For WM2000 Bank 01, version 0.1 parses the game's SFX scripts and maps waveform selectors
-to pitch keys. The known 11,025 Hz and 22,050 Hz entries provide the rate anchors. Sounds
-that are played at multiple pitches display alternate playback-equivalent rates.
+## Expert CTL/TBL override
 
-For VPW2, exact list values are used where available. The current game-profile defaults are:
+The main window includes an **Expert override** section:
 
-- Bank 02 entrance themes: 22,050 Hz
-- Banks 03–05 announcers: 7,000 Hz **estimate**
-- Banks 06–07 wrestler voices: 11,025 Hz
+- `CTL end hex` — optional manual CTL end offset. Currently validated for safety, but normal replacements do not grow CTL.
+- `TBL end hex` — optional manual TBL end offset. Use this when a rebuilt bank is larger than the normal allocation and you know a later ROM range is free.
+- `Force` — allows nonblank override ranges. Leave this off unless you have manually verified the target range.
 
-Unknown musical instrument rates remain unknown unless the source list confirms them.
+When a rebuilt bank is too large, the error dialog reports:
+
+- oversize amount in hex
+- normal TBL end
+- allowed TBL end
+- minimum required end
+- suggested 16-byte-aligned TBL override end
+
+No whole-ROM expansion is performed. Overrides only allow writing farther inside the existing ROM file.
+
+## Still blocked on purpose
+
+- Looped sounds are not replaceable yet because the ADPCM loop-history state must be regenerated.
+- The importer does not resample. The WAV's PCM is encoded exactly as supplied.
+- Force override can corrupt a ROM if the user points it at live game data. It is intentionally marked as expert-only.
+
+## Existing browser and rate features
+
+- Automatic NWXE / NA2J detection.
+- `.z64`, `.v64`, and `.n64` input normalization.
+- All 3 WM2000 banks and all 8 VPW2 banks.
+- AKI `N64 PtrTablesV2` parsing.
+- VPW2 and WM2000 SFX script pitch tracing.
+- Per-wave coarse tuning where used.
+- AJ World labels and confirmed reference rates.
+- ROM-derived playback-equivalent rates for missing entries.
+- Nintendo VADPCM decoding.
+- Windows playback and WAV export.
+- Search, bank filtering, and metadata CSV export.
 
 ## Build on Windows
 
-### Visual Studio 2022
+Install Visual Studio 2022 with **Desktop development with C++**, the Windows SDK, and CMake tools. Run:
 
-Install Visual Studio 2022 with:
+```bat
+build-windows.bat
+```
 
-- **Desktop development with C++**
-- Windows 10 or 11 SDK
-- CMake tools for Windows
-
-Then double-click `build-windows.bat`, or run:
+or:
 
 ```bat
 cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-The application and its data files will be placed under:
+The application and `data` directory are placed under `build\Release`.
+
+## GitHub Actions
+
+The included workflow builds and uploads:
 
 ```text
-build\Release\
+AKISoundStudio-v0.4-win64
 ```
-
-Keep the `data` directory beside `AKISoundStudio.exe`.
-
-### GitHub Actions
-
-Push the project to GitHub. The included workflow builds a 64-bit Windows package and
-uploads `AKISoundStudio-v0.1-win64.zip` as a workflow artifact.
-
-## Validation completed
-
-The platform-independent core was compiled with GCC and Clang using C++17 warnings enabled.
-It was tested directly against the uploaded US WrestleMania 2000 ROM:
-
-- Detected `NWXE` correctly.
-- Parsed all 238 waveform records across its three banks.
-- Located Bank 01 / `005F`.
-- Resolved its current ROM-derived rate entry to 33,038 Hz.
-- Decoded its VADPCM waveform to 57,504 PCM samples.
-- The decoded PCM bytes matched the existing extracted `005F` WAV sample-for-sample.
-
-The VPW2 offsets and bank layout are included, but the NA2J parser still needs a full runtime
-smoke test against a VPW2 ROM before calling version 0.1 release-ready.
-
-## Not in version 0.1
-
-- WAV import
-- Nintendo VADPCM encoding
-- Replacing sounds in the ROM
-- Relocating or rebuilding banks
-- N64 CRC repair after ROM edits
-- Other AKI games
-
-Those are the version 0.2 milestone. The import path must distinguish resampling from merely
-changing a WAV header and must preserve the user's requested audible duration.
 
 ## Project layout
 
 ```text
-src/AkiCore.*       ROM, bank, rate, decoder, WAV and CSV core
+src/AkiCore.*       ROM, bank, rate, decoder, encoder, WAV, bank repack and CRC core
 src/App.cpp         Native Win32 desktop interface
-data/               VPW2 and WM2000 labels/rate references
-tests/              Core smoke test
+data/               VPW2 and WM2000 labels/reference rates
+tests/              Parser, decoder, encoder, repack and CRC smoke tests
 .github/workflows/  Windows build and package workflow
 ```
-
-## Reference material
-
-- N64 Sound Tool source: https://github.com/jombo23/N64-Tools
-- VPW2 sound list: https://vpw.ajworld.net/vpw2/sounds.txt
-- WrestleMania 2000 sound list: https://vpw.ajworld.net/wm2k/sounds.txt
 
 No ROM data or copyrighted game audio is included.

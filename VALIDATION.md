@@ -1,35 +1,49 @@
-# Validation log — AKI Sound Studio 0.1
+# AKI Sound Studio 0.4.0 validation
 
-## Core build
+Validation performed in the build workspace before packaging.
 
-- C++ standard: C++17
-- GCC build: PASS
-- Clang `-Wall -Wextra -Wpedantic` core compile: PASS
-- CTest utility smoke test: PASS
+## Compiler smoke test
 
-## WrestleMania 2000 ROM smoke test
+The platform-independent core configured and built successfully with GCC 14.2.0 on Linux:
 
-Input used locally during development:
+```text
+cmake -S AKISoundStudio-v0.4.0-source -B aki04-build -DCMAKE_BUILD_TYPE=Release
+cmake --build aki04-build -j2
+```
 
-- Game code: `NWXE`
-- Parsed banks: 3
-- Parsed waveform records: 238
+## ROM parser / decoder / encoder tests
 
-Target verification:
+The smoke test passed against both uploaded ROMs:
 
-- Bank: `0001`
-- Sound: `005F`
-- VADPCM frames decoded successfully
-- PCM samples: 57,504
-- Decoder PCM SHA-1: `bce117b9963df6616752d273fb2d830e3a2153f8`
-- Existing extracted WAV PCM SHA-1: `bce117b9963df6616752d273fb2d830e3a2153f8`
-- Sample-for-sample equality: PASS
+```text
+PASS: WWF WrestleMania 2000 (USA)
+Sounds parsed: 238
+Decoded target: bank 0001 / 005F -> 57504 PCM samples
+Round-trip encoder SNR: 999 dB
+Repaired CRC: 90599003 / 086EADC5
 
-The extracted WAV header rate was not used to infer the ROM rate. Only PCM equality was used
-to validate the decoder.
+PASS: Virtual Pro-Wrestling 2: Oudou Keishou (Japan)
+Sounds parsed: 516
+Decoded target: bank 0001 / 0037 -> 44432 PCM samples
+Round-trip encoder SNR: 999 dB
+Repaired CRC: CD094235 / 88074B62
+```
 
-## Pending validation
+## Oversized replacement / bank-local repack test
 
-- Build and launch the Win32 GUI using Visual Studio/GitHub Actions.
-- Run the complete parser against the clean NA2J VPW2 ROM.
-- Compare representative VPW2 decoded PCM against known-good N64 Sound Tool exports.
+The v0.4 smoke test now builds an intentionally oversized replacement by adding extra PCM samples to the decoded target, then imports it. The replacement is larger than the original sound slot, but succeeds because the full bank TBL is rebuilt and still fits its bank allocation.
+
+A direct Vince test against WM2000 Bank 01 / 005F also passed:
+
+```text
+encoded=32481 oldslot=32346 rebuilt=1596208 cap=1601856 override=0
+```
+
+That proves v0.4 no longer requires the replacement to fit the original sample slot. It uses the bank-local TBL allocation instead.
+
+## Safety behavior
+
+- Looped sounds remain blocked.
+- Normal mode rejects rebuilt TBLs that exceed the known allocation.
+- Expert override validates hex end offsets and checks that newly claimed area is blank unless Force is enabled.
+- Save still repairs CIC-6102 CRC1/CRC2.

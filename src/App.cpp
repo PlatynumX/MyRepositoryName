@@ -1,4 +1,3 @@
-
 #include "AkiCore.h"
 
 #include <windows.h>
@@ -13,6 +12,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <filesystem>
+#include <iomanip>
 #include <optional>
 #include <iterator>
 #include <sstream>
@@ -27,7 +27,7 @@
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"AKISoundStudioWindow";
-constexpr wchar_t kAppTitle[] = L"AKI Sound Studio 0.1";
+constexpr wchar_t kAppTitle[] = L"AKI Sound Studio 0.4.0";
 
 constexpr int IDC_OPEN_ROM = 1001;
 constexpr int IDC_EXPORT_CSV = 1002;
@@ -42,6 +42,13 @@ constexpr int IDC_EXPORT_WAV = 1010;
 constexpr int IDC_OPEN_FOLDER = 1011;
 constexpr int IDC_ROM_SUMMARY = 1012;
 constexpr int IDC_STATUS = 1013;
+constexpr int IDC_REPLACE_WAV = 1014;
+constexpr int IDC_SAVE_ROM = 1015;
+constexpr int IDC_OVERRIDE_ENABLE = 1016;
+constexpr int IDC_CTL_OVERRIDE_END = 1017;
+constexpr int IDC_TBL_OVERRIDE_END = 1018;
+constexpr int IDC_FORCE_OVERRIDE = 1019;
+constexpr int IDC_OVERRIDE_LABEL = 1020;
 
 constexpr int ID_FILE_OPEN = 40001;
 constexpr int ID_FILE_EXPORT_WAV = 40002;
@@ -50,10 +57,13 @@ constexpr int ID_FILE_EXIT = 40004;
 constexpr int ID_PLAY_SELECTED = 40005;
 constexpr int ID_STOP_PLAYBACK = 40006;
 constexpr int ID_HELP_ABOUT = 40007;
+constexpr int ID_FILE_REPLACE_WAV = 40008;
+constexpr int ID_FILE_SAVE_ROM = 40009;
 
 struct AppState {
     HWND mainWindow = nullptr;
     HWND openButton = nullptr;
+    HWND saveRomButton = nullptr;
     HWND exportCsvButton = nullptr;
     HWND bankCombo = nullptr;
     HWND searchEdit = nullptr;
@@ -63,6 +73,12 @@ struct AppState {
     HWND playButton = nullptr;
     HWND stopButton = nullptr;
     HWND exportWavButton = nullptr;
+    HWND replaceWavButton = nullptr;
+    HWND overrideEnableCheck = nullptr;
+    HWND ctlOverrideEndEdit = nullptr;
+    HWND tblOverrideEndEdit = nullptr;
+    HWND forceOverrideCheck = nullptr;
+    HWND overrideLabel = nullptr;
     HWND openFolderButton = nullptr;
     HWND romSummary = nullptr;
     HWND status = nullptr;
@@ -76,6 +92,7 @@ struct AppState {
     aki::LabelDatabase labels;
     std::vector<size_t> visibleIndices;
     bool romLoaded = false;
+    bool dirty = false;
 };
 
 AppState gApp;
@@ -168,6 +185,26 @@ std::wstring OpenRomDialog() {
     return filename;
 }
 
+std::wstring OpenWavDialog() {
+    wchar_t filename[32768]{};
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = gApp.mainWindow;
+    dialog.lpstrFilter =
+        L"PCM Wave audio (*.wav)\0*.wav\0All files (*.*)\0*.*\0";
+    dialog.lpstrFile = filename;
+    dialog.nMaxFile = static_cast<DWORD>(std::size(filename));
+    dialog.Flags =
+        OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    dialog.lpstrTitle = L"Choose replacement PCM WAV";
+    if (!gApp.lastExportDirectory.empty()) {
+        dialog.lpstrInitialDir =
+            gApp.lastExportDirectory.c_str();
+    }
+    if (!GetOpenFileNameW(&dialog)) return {};
+    return filename;
+}
+
 std::wstring SaveFileDialog(const wchar_t* title,
                             const wchar_t* filter,
                             const wchar_t* defaultExtension,
@@ -190,6 +227,10 @@ std::wstring SaveFileDialog(const wchar_t* title,
     return filename;
 }
 
+void UpdateSaveAction() {
+    EnableWindow(gApp.saveRomButton, gApp.romLoaded && gApp.dirty);
+}
+
 void EnableRomActions(bool enabled) {
     EnableWindow(gApp.exportCsvButton, enabled);
     EnableWindow(gApp.bankCombo, enabled);
@@ -200,7 +241,13 @@ void EnableRomActions(bool enabled) {
     EnableWindow(gApp.playButton, enabled);
     EnableWindow(gApp.stopButton, enabled);
     EnableWindow(gApp.exportWavButton, enabled);
+    EnableWindow(gApp.replaceWavButton, enabled);
+    EnableWindow(gApp.overrideEnableCheck, enabled);
+    EnableWindow(gApp.ctlOverrideEndEdit, enabled);
+    EnableWindow(gApp.tblOverrideEndEdit, enabled);
+    EnableWindow(gApp.forceOverrideCheck, enabled);
     EnableWindow(gApp.openFolderButton, enabled);
+    UpdateSaveAction();
 }
 
 std::optional<size_t> SelectedSoundIndex() {
@@ -213,6 +260,60 @@ std::optional<size_t> SelectedSoundIndex() {
     const size_t index = static_cast<size_t>(item.lParam);
     if (index >= gApp.rom.sounds.size()) return std::nullopt;
     return index;
+}
+
+std::wstring TrimWide(std::wstring value) {
+    const auto first = value.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return {};
+    const auto last = value.find_last_not_of(L" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+bool ParseOptionalHexOffset(HWND edit,
+                            const wchar_t* label,
+                            uint32_t& value,
+                            std::wstring& error) {
+    value = 0;
+    std::wstring text = TrimWide(GetWindowTextString(edit));
+    if (text.empty()) return true;
+    if (text.size() > 2 && text[0] == L'0' && (text[1] == L'x' || text[1] == L'X')) {
+        text = text.substr(2);
+    }
+    if (text.empty()) return true;
+    for (wchar_t ch : text) {
+        if (!iswxdigit(ch)) {
+            error = std::wstring(label) + L" must be a hexadecimal ROM offset.";
+            return false;
+        }
+    }
+    try {
+        const unsigned long parsed = std::stoul(text, nullptr, 16);
+        value = static_cast<uint32_t>(parsed);
+        return true;
+    } catch (...) {
+        error = std::wstring(label) + L" is outside the supported 32-bit range.";
+        return false;
+    }
+}
+
+bool CurrentBankWriteOptions(aki::BankWriteOptions& options,
+                             std::wstring& error) {
+    options = {};
+    if (Button_GetCheck(gApp.overrideEnableCheck) != BST_CHECKED) return true;
+    options.enableSizeOverride = true;
+    options.forceNonBlankOverride =
+        Button_GetCheck(gApp.forceOverrideCheck) == BST_CHECKED;
+    if (!ParseOptionalHexOffset(gApp.ctlOverrideEndEdit, L"CTL override end", options.controlEndOffset, error)) {
+        return false;
+    }
+    if (!ParseOptionalHexOffset(gApp.tblOverrideEndEdit, L"TBL override end", options.waveEndOffset, error)) {
+        return false;
+    }
+    if (options.controlEndOffset == 0 && options.waveEndOffset == 0) {
+        error = L"Expert override is enabled, but no CTL or TBL override end offset was entered.";
+        return false;
+    }
+    return true;
 }
 
 uint32_t SelectedRateOrZero() {
@@ -250,12 +351,30 @@ std::wstring SoundDetails(const aki::SoundRecord& sound) {
     }
     if (!sound.label.rate.note.empty()) out << L"Notes: " << Utf8ToWide(sound.label.rate.note) << L"\r\n";
 
-    out << L"\r\nEncoded VADPCM bytes: " << sound.encodedBytes << L"\r\n";
+    out << L"\r\nEncoded VADPCM bytes: " << sound.encodedBytes
+        << L" / original slot " << sound.slotCapacityBytes() << L"\r\n";
     out << L"Decoded PCM samples: " << sound.decodedSampleCount() << L"\r\n";
+    out << L"Modified in memory: " << (sound.modified ? L"Yes" : L"No") << L"\r\n";
+    if (sound.modified) {
+        out << L"Imported WAV: " << sound.replacementPcmSamples
+            << L" samples at " << sound.replacementSampleRate << L" Hz\r\n";
+    }
     out << L"Control record: 0x" << Utf8ToWide(aki::Hex8(sound.controlRecordOffset)) << L"\r\n";
     out << L"Wave data: 0x" << Utf8ToWide(aki::Hex8(sound.waveDataOffset)) << L"\r\n";
     out << L"Predictor order/count: " << sound.predictorOrder << L" / " << sound.predictorCount << L"\r\n";
     out << L"Loop start/end: " << sound.loopStart << L" / " << sound.loopEnd << L"\r\n";
+
+    aki::BankAllocation allocation;
+    std::string allocationError;
+    if (gApp.romLoaded && aki::GetBankAllocation(gApp.rom, sound.bankId, allocation, allocationError)) {
+        out << L"\r\nBank allocation:\r\n";
+        out << L"  CTL: 0x" << Utf8ToWide(aki::Hex8(allocation.controlStartOffset))
+            << L" - 0x" << Utf8ToWide(aki::Hex8(allocation.normalControlEndOffset))
+            << L" (0x" << Utf8ToWide(aki::Hex8(allocation.normalControlCapacityBytes())) << L" bytes)\r\n";
+        out << L"  TBL: 0x" << Utf8ToWide(aki::Hex8(allocation.waveStartOffset))
+            << L" - 0x" << Utf8ToWide(aki::Hex8(allocation.normalWaveEndOffset))
+            << L" (0x" << Utf8ToWide(aki::Hex8(allocation.normalWaveCapacityBytes())) << L" bytes)\r\n";
+    }
     return out.str();
 }
 
@@ -321,6 +440,7 @@ void RefreshSoundList() {
         SetListSubItem(row, 4, Utf8ToWide(aki::RateConfidenceText(sound.label.rate.confidence)));
         SetListSubItem(row, 5, std::to_wstring(sound.encodedBytes));
         SetListSubItem(row, 6, std::to_wstring(sound.decodedSampleCount()));
+        SetListSubItem(row, 7, sound.modified ? L"Modified" : L"Original");
         gApp.visibleIndices.push_back(index);
         ++row;
     }
@@ -387,6 +507,7 @@ void LoadRomFromPath(const std::filesystem::path& path) {
     }
 
     gApp.romLoaded = true;
+    gApp.dirty = false;
     gApp.lastExportDirectory = path.parent_path();
     EnableRomActions(true);
     PopulateBankFilter();
@@ -395,6 +516,7 @@ void LoadRomFromPath(const std::filesystem::path& path) {
     summary << Utf8ToWide(gApp.rom.profile->displayName)
             << L"  |  Code " << Utf8ToWide(gApp.rom.gameCode)
             << L"  |  " << gApp.rom.sounds.size() << L" sounds"
+            << L"  |  Mixer " << gApp.rom.profile->mixerRateHz << L" Hz"
             << L"  |  SHA-1 " << Utf8ToWide(gApp.rom.sha1);
     SetWindowTextW(gApp.romSummary, summary.str().c_str());
 
@@ -466,6 +588,115 @@ void ExportMetadataCsv() {
     SetStatus(L"Exported metadata CSV.");
 }
 
+
+void ReplaceSelectedWav() {
+    const auto selected = SelectedSoundIndex();
+    if (!selected) {
+        ShowInfo(L"Select a sound first.");
+        return;
+    }
+
+    const std::wstring selectedPath = OpenWavDialog();
+    if (selectedPath.empty()) return;
+
+    aki::WavPcm16 wav;
+    std::string error;
+    if (!aki::ReadPcm16Wav(selectedPath, wav, error)) {
+        ShowError(Utf8ToWide(error));
+        return;
+    }
+
+    const uint32_t expectedRate = SelectedRateOrZero();
+    if (expectedRate != 0 && wav.sampleRate != expectedRate) {
+        std::wostringstream warning;
+        warning
+            << L"The WAV header is " << wav.sampleRate
+            << L" Hz, while the selected sound is currently set to "
+            << expectedRate << L" Hz.\r\n\r\n"
+            << L"AKI Sound Studio does not resample during import. "
+            << L"The PCM samples will be encoded exactly as supplied, "
+            << L"and the game will play them according to its own sound "
+            << L"rate/tuning path.\r\n\r\nContinue anyway?";
+        if (MessageBoxW(gApp.mainWindow, warning.str().c_str(),
+                        kAppTitle, MB_YESNO | MB_ICONWARNING) != IDYES) {
+            return;
+        }
+    }
+
+    aki::BankWriteOptions writeOptions;
+    std::wstring optionError;
+    if (!CurrentBankWriteOptions(writeOptions, optionError)) {
+        ShowError(optionError);
+        return;
+    }
+
+    auto& sound = gApp.rom.sounds[*selected];
+    aki::ReplacementResult result;
+    if (!aki::ReplaceSoundPcm(gApp.rom, sound, wav, writeOptions, result, error)) {
+        ShowError(Utf8ToWide(error));
+        return;
+    }
+
+    gApp.dirty = true;
+    UpdateSaveAction();
+    gApp.lastExportDirectory =
+        std::filesystem::path(selectedPath).parent_path();
+
+    RefreshSoundList();
+    std::wostringstream status;
+    status << L"Repacked Bank " << Utf8ToWide(aki::Hex4(sound.bankId))
+           << L" after replacing " << Utf8ToWide(aki::Hex4(sound.soundId))
+           << L": " << result.inputSamples << L" PCM samples -> "
+           << result.encodedBytes << L" VADPCM bytes; rebuilt TBL "
+           << result.rebuiltTblBytes << L" / " << result.allowedTblCapacityBytes
+           << L" bytes" << (result.sizeOverrideUsed ? L" (expert override)" : L"")
+           << L". Save the ROM to keep it.";
+    SetStatus(status.str());
+}
+
+void SavePatchedRom() {
+    if (!gApp.romLoaded) return;
+    if (!gApp.dirty) {
+        ShowInfo(L"There are no unsaved waveform replacements.");
+        return;
+    }
+
+    std::wstring base = gApp.rom.sourcePath.stem().wstring();
+    if (base.empty()) base = Utf8ToWide(gApp.rom.gameCode);
+    const std::wstring suggested = base + L"_AKI_Sound_Mod.z64";
+    const std::wstring path = SaveFileDialog(
+        L"Save patched AKI ROM",
+        L"Nintendo 64 big-endian ROM (*.z64)\0*.z64\0All files (*.*)\0*.*\0",
+        L"z64",
+        suggested);
+    if (path.empty()) return;
+
+    uint32_t crc1 = 0;
+    uint32_t crc2 = 0;
+    std::string error;
+    if (!aki::SaveRomZ64(gApp.rom, path, crc1, crc2, error)) {
+        ShowError(Utf8ToWide(error));
+        return;
+    }
+
+    for (auto& sound : gApp.rom.sounds) sound.modified = false;
+    gApp.dirty = false;
+    UpdateSaveAction();
+    gApp.lastExportDirectory =
+        std::filesystem::path(path).parent_path();
+    RefreshSoundList();
+
+    std::wostringstream message;
+    message << L"Saved " << std::filesystem::path(path).filename().wstring()
+            << L"\r\n\r\n"
+            << L"Output format: big-endian .z64\r\n"
+            << L"CRC1: 0x" << std::uppercase << std::hex
+            << std::setw(8) << std::setfill(L'0') << crc1 << L"\r\n"
+            << L"CRC2: 0x" << std::setw(8) << crc2;
+    ShowInfo(message.str());
+    SetStatus(L"Patched ROM saved with repaired N64 CRC.");
+}
+
 void PlaySelected() {
     const auto selected = SelectedSoundIndex();
     if (!selected) {
@@ -510,15 +741,15 @@ void OpenExportFolder() {
 
 void ShowAbout() {
     const wchar_t* text =
-        L"AKI Sound Studio 0.1\r\n\r\n"
-        L"Windows-only sound-bank browser for Virtual Pro-Wrestling 2 and WWF WrestleMania 2000.\r\n\r\n"
-        L"Current milestone:\r\n"
-        L"• Automatic NWXE / NA2J ROM detection\r\n"
-        L"• N64 PtrTablesV2 bank parsing\r\n"
-        L"• AKI label and sample-rate evidence\r\n"
-        L"• Nintendo VADPCM decoding\r\n"
-        L"• WAV playback/export and metadata CSV export\r\n\r\n"
-        L"Waveform replacement and VADPCM encoding are intentionally reserved for the next milestone.";
+        L"AKI Sound Studio 0.4\r\n\r\n"
+        L"Windows-only sound-bank editor for Virtual Pro-Wrestling 2 and WWF WrestleMania 2000.\r\n\r\n"
+        L"Version 0.3 adds:\r\n"
+        L"• 16-bit mono/stereo PCM WAV import\r\n"
+        L"• Nintendo VADPCM encoding with the sound's original predictor book\r\n"
+        L"• Safe in-place replacement when the encoded audio fits the original slot\r\n"
+        L"• Big-endian .z64 save-as\r\n"
+        L"• CIC-6102 N64 CRC1/CRC2 repair\r\n\r\n"
+        L"Looped-sound rebuilding and wave-data relocation remain blocked until their metadata paths are handled safely.";
     MessageBoxW(gApp.mainWindow, text, kAppTitle, MB_OK | MB_ICONINFORMATION);
 }
 
@@ -531,26 +762,33 @@ void LayoutControls(HWND window, int width, int height) {
     constexpr int bottomHeight = 28;
 
     int y = margin;
-    MoveWindow(gApp.openButton, margin, y, 120, topRowHeight, TRUE);
-    MoveWindow(gApp.exportCsvButton, margin + 128, y, 130, topRowHeight, TRUE);
-    MoveWindow(gApp.openFolderButton, margin + 266, y, 125, topRowHeight, TRUE);
-    MoveWindow(gApp.romSummary, margin + 405, y + 3, std::max(100, width - margin - 405), summaryHeight, TRUE);
+    MoveWindow(gApp.openButton, margin, y, 105, topRowHeight, TRUE);
+    MoveWindow(gApp.saveRomButton, margin + 113, y, 125, topRowHeight, TRUE);
+    MoveWindow(gApp.exportCsvButton, margin + 246, y, 125, topRowHeight, TRUE);
+    MoveWindow(gApp.openFolderButton, margin + 379, y, 125, topRowHeight, TRUE);
+    MoveWindow(gApp.romSummary, margin + 518, y + 3, std::max(100, width - margin - 518), summaryHeight, TRUE);
     y += topRowHeight + 8;
 
     MoveWindow(gApp.bankCombo, margin, y, 285, 250, TRUE);
     MoveWindow(gApp.searchEdit, margin + 295, y, std::max(100, width - detailsWidth - margin * 3 - 295), filterHeight, TRUE);
     y += filterHeight + 8;
 
-    const int contentHeight = std::max(100, height - y - bottomHeight - margin * 2);
+    const int contentHeight = std::max(150, height - y - bottomHeight - margin * 2);
     const int listWidth = std::max(250, width - detailsWidth - margin * 3);
     MoveWindow(gApp.soundList, margin, y, listWidth, contentHeight, TRUE);
 
     const int detailsX = margin * 2 + listWidth;
-    MoveWindow(gApp.detailsEdit, detailsX, y, detailsWidth, contentHeight - 72, TRUE);
-    MoveWindow(gApp.rateEdit, detailsX, y + contentHeight - 62, 105, 26, TRUE);
-    MoveWindow(gApp.playButton, detailsX + 113, y + contentHeight - 62, 72, 26, TRUE);
-    MoveWindow(gApp.stopButton, detailsX + 193, y + contentHeight - 62, 62, 26, TRUE);
-    MoveWindow(gApp.exportWavButton, detailsX + 263, y + contentHeight - 62, 127, 26, TRUE);
+    MoveWindow(gApp.detailsEdit, detailsX, y, detailsWidth, contentHeight - 150, TRUE);
+    MoveWindow(gApp.rateEdit, detailsX, y + contentHeight - 140, 105, 26, TRUE);
+    MoveWindow(gApp.playButton, detailsX + 113, y + contentHeight - 140, 72, 26, TRUE);
+    MoveWindow(gApp.stopButton, detailsX + 193, y + contentHeight - 140, 62, 26, TRUE);
+    MoveWindow(gApp.exportWavButton, detailsX + 263, y + contentHeight - 140, 127, 26, TRUE);
+    MoveWindow(gApp.replaceWavButton, detailsX, y + contentHeight - 106, detailsWidth, 28, TRUE);
+    MoveWindow(gApp.overrideLabel, detailsX, y + contentHeight - 70, 104, 24, TRUE);
+    MoveWindow(gApp.overrideEnableCheck, detailsX + 106, y + contentHeight - 72, 74, 24, TRUE);
+    MoveWindow(gApp.forceOverrideCheck, detailsX + 184, y + contentHeight - 72, 70, 24, TRUE);
+    MoveWindow(gApp.ctlOverrideEndEdit, detailsX, y + contentHeight - 40, 188, 26, TRUE);
+    MoveWindow(gApp.tblOverrideEndEdit, detailsX + 200, y + contentHeight - 40, 190, 26, TRUE);
 
     MoveWindow(gApp.status, margin, height - bottomHeight, width - margin * 2, 22, TRUE);
 }
@@ -566,6 +804,7 @@ void CreateMainControls(HWND window) {
     HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
     gApp.openButton = CreateControl(L"BUTTON", L"Open ROM...", BS_PUSHBUTTON | WS_TABSTOP, IDC_OPEN_ROM, window);
+    gApp.saveRomButton = CreateControl(L"BUTTON", L"Save ROM As...", BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE_ROM, window);
     gApp.exportCsvButton = CreateControl(L"BUTTON", L"Export report...", BS_PUSHBUTTON | WS_TABSTOP, IDC_EXPORT_CSV, window);
     gApp.openFolderButton = CreateControl(L"BUTTON", L"Open export folder", BS_PUSHBUTTON | WS_TABSTOP, IDC_OPEN_FOLDER, window);
     gApp.romSummary = CreateControl(L"STATIC", L"No ROM loaded.", SS_LEFT | SS_NOPREFIX, IDC_ROM_SUMMARY, window);
@@ -584,6 +823,7 @@ void CreateMainControls(HWND window) {
     AddListColumn(4, 132, L"Confidence");
     AddListColumn(5, 105, L"Encoded bytes");
     AddListColumn(6, 110, L"PCM samples");
+    AddListColumn(7, 82, L"State");
 
     gApp.detailsEdit = CreateControl(L"EDIT", L"Select a sound to inspect its ROM metadata and rate evidence.",
                                      ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_BORDER,
@@ -593,12 +833,20 @@ void CreateMainControls(HWND window) {
     gApp.playButton = CreateControl(L"BUTTON", L"Play", BS_PUSHBUTTON | WS_TABSTOP, IDC_PLAY, window);
     gApp.stopButton = CreateControl(L"BUTTON", L"Stop", BS_PUSHBUTTON | WS_TABSTOP, IDC_STOP, window);
     gApp.exportWavButton = CreateControl(L"BUTTON", L"Export WAV...", BS_PUSHBUTTON | WS_TABSTOP, IDC_EXPORT_WAV, window);
+    gApp.replaceWavButton = CreateControl(L"BUTTON", L"Replace selected sound from WAV...", BS_PUSHBUTTON | WS_TABSTOP, IDC_REPLACE_WAV, window);
+    gApp.overrideLabel = CreateControl(L"STATIC", L"Expert override:", SS_LEFT | SS_NOPREFIX, IDC_OVERRIDE_LABEL, window);
+    gApp.overrideEnableCheck = CreateControl(L"BUTTON", L"Enable", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OVERRIDE_ENABLE, window);
+    gApp.ctlOverrideEndEdit = CreateControl(L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, IDC_CTL_OVERRIDE_END, window, WS_EX_CLIENTEDGE);
+    gApp.tblOverrideEndEdit = CreateControl(L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, IDC_TBL_OVERRIDE_END, window, WS_EX_CLIENTEDGE);
+    gApp.forceOverrideCheck = CreateControl(L"BUTTON", L"Force", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_FORCE_OVERRIDE, window);
+    Edit_SetCueBannerText(gApp.ctlOverrideEndEdit, L"CTL end hex");
+    Edit_SetCueBannerText(gApp.tblOverrideEndEdit, L"TBL end hex");
     gApp.status = CreateControl(L"STATIC", L"Open a VPW2 or WM2000 ROM to begin.", SS_LEFT | SS_NOPREFIX,
                                 IDC_STATUS, window);
 
-    const HWND controls[]{gApp.openButton, gApp.exportCsvButton, gApp.openFolderButton, gApp.romSummary,
+    const HWND controls[]{gApp.openButton, gApp.saveRomButton, gApp.exportCsvButton, gApp.openFolderButton, gApp.romSummary,
                           gApp.bankCombo, gApp.searchEdit, gApp.soundList, gApp.detailsEdit, gApp.rateEdit,
-                          gApp.playButton, gApp.stopButton, gApp.exportWavButton, gApp.status};
+                          gApp.playButton, gApp.stopButton, gApp.exportWavButton, gApp.replaceWavButton, gApp.overrideLabel, gApp.overrideEnableCheck, gApp.ctlOverrideEndEdit, gApp.tblOverrideEndEdit, gApp.forceOverrideCheck, gApp.status};
     for (HWND control : controls) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 
     EnableRomActions(false);
@@ -608,7 +856,9 @@ HMENU CreateAppMenu() {
     HMENU menu = CreateMenu();
     HMENU file = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, ID_FILE_OPEN, L"&Open ROM...\tCtrl+O");
+    AppendMenuW(file, MF_STRING, ID_FILE_SAVE_ROM, L"&Save patched ROM as...");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file, MF_STRING, ID_FILE_REPLACE_WAV, L"&Replace selected sound from WAV...");
     AppendMenuW(file, MF_STRING, ID_FILE_EXPORT_WAV, L"Export selected &WAV...");
     AppendMenuW(file, MF_STRING, ID_FILE_EXPORT_CSV, L"Export sound &report...");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
@@ -641,6 +891,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             const int id = LOWORD(wParam);
             const int notification = HIWORD(wParam);
             if (id == IDC_OPEN_ROM || id == ID_FILE_OPEN) OpenRom();
+            else if (id == IDC_SAVE_ROM || id == ID_FILE_SAVE_ROM) SavePatchedRom();
+            else if (id == IDC_REPLACE_WAV || id == ID_FILE_REPLACE_WAV) ReplaceSelectedWav();
             else if (id == IDC_EXPORT_CSV || id == ID_FILE_EXPORT_CSV) ExportMetadataCsv();
             else if (id == IDC_EXPORT_WAV || id == ID_FILE_EXPORT_WAV) ExportSelectedWav();
             else if (id == IDC_PLAY || id == ID_PLAY_SELECTED) PlaySelected();
@@ -676,6 +928,18 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             DragFinish(drop);
             return 0;
         }
+
+        case WM_CLOSE:
+            if (gApp.dirty) {
+                const int answer = MessageBoxW(
+                    window,
+                    L"There are unsaved sound replacements. Exit without saving?",
+                    kAppTitle,
+                    MB_YESNO | MB_ICONWARNING);
+                if (answer != IDYES) return 0;
+            }
+            DestroyWindow(window);
+            return 0;
 
         case WM_DESTROY:
             PlaySoundW(nullptr, nullptr, 0);

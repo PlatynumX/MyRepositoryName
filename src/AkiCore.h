@@ -34,6 +34,7 @@ struct BankDefinition {
     uint16_t bankId = 0;
     uint32_t controlOffset = 0;
     uint32_t waveOffset = 0;
+    uint32_t sequenceObjectOffset = 0;
     std::string description;
 };
 
@@ -42,6 +43,7 @@ struct GameProfile {
     std::string gameCode;
     std::string displayName;
     std::string knownSha1;
+    uint32_t mixerRateHz = 0;
     std::vector<BankDefinition> banks;
 };
 
@@ -64,14 +66,61 @@ struct SoundRecord {
     uint32_t controlRecordOffset = 0;
     uint32_t waveDataOffset = 0;
     uint32_t encodedBytes = 0;
+    uint32_t originalEncodedBytes = 0;
     uint32_t loopStart = 0;
     uint32_t loopEnd = 0;
     uint32_t predictorOrder = 0;
     uint32_t predictorCount = 0;
+    int16_t coarseTuneSemitones = 0;
+    std::vector<uint8_t> pitchKeys;
     std::vector<int16_t> predictorBook;
+    std::vector<uint8_t> replacementEncoded;
     SoundLabel label;
+    uint32_t replacementSampleRate = 0;
+    uint32_t replacementPcmSamples = 0;
+    bool modified = false;
 
     [[nodiscard]] uint32_t decodedSampleCount() const;
+    [[nodiscard]] uint32_t slotCapacityBytes() const;
+};
+
+struct WavPcm16 {
+    uint32_t sampleRate = 0;
+    uint16_t sourceChannels = 0;
+    std::vector<int16_t> monoSamples;
+};
+
+struct BankAllocation {
+    uint16_t bankId = 0;
+    uint32_t controlStartOffset = 0;
+    uint32_t normalControlEndOffset = 0;
+    uint32_t waveStartOffset = 0;
+    uint32_t normalWaveEndOffset = 0;
+
+    [[nodiscard]] uint32_t normalControlCapacityBytes() const;
+    [[nodiscard]] uint32_t normalWaveCapacityBytes() const;
+};
+
+struct BankWriteOptions {
+    bool enableSizeOverride = false;
+    uint32_t controlEndOffset = 0;
+    uint32_t waveEndOffset = 0;
+    bool forceNonBlankOverride = false;
+};
+
+struct ReplacementResult {
+    uint32_t inputSampleRate = 0;
+    uint32_t inputSamples = 0;
+    uint32_t paddedSamples = 0;
+    uint32_t encodedBytes = 0;
+    uint32_t slotCapacityBytes = 0;
+    uint32_t rebuiltTblBytes = 0;
+    uint32_t normalTblCapacityBytes = 0;
+    uint32_t allowedTblCapacityBytes = 0;
+    uint32_t normalTblEndOffset = 0;
+    uint32_t allowedTblEndOffset = 0;
+    bool bankRepacked = false;
+    bool sizeOverrideUsed = false;
 };
 
 struct LoadedRom {
@@ -101,8 +150,37 @@ const GameProfile* DetectProfile(const std::string& gameCode);
 bool LoadRom(const std::filesystem::path& path, LoadedRom& out, std::string& error);
 bool ParseAkiBanks(LoadedRom& rom, const LabelDatabase* labels, std::string& error);
 void ApplyProfileRateRules(LoadedRom& rom);
+bool GetBankAllocation(const LoadedRom& rom, uint16_t bankId, BankAllocation& allocation, std::string& error);
 
 std::vector<int16_t> DecodeSelectedSound(const LoadedRom& rom, const SoundRecord& sound, std::string& error);
+bool ReadPcm16Wav(const std::filesystem::path& path,
+                  WavPcm16& wav,
+                  std::string& error);
+bool EncodePcmWithOriginalBook(const SoundRecord& sound,
+                               const std::vector<int16_t>& samples,
+                               std::vector<uint8_t>& encoded,
+                               uint32_t& paddedSamples,
+                               std::string& error);
+bool ReplaceSoundPcm(LoadedRom& rom,
+                     SoundRecord& sound,
+                     const WavPcm16& wav,
+                     ReplacementResult& result,
+                     std::string& error);
+bool ReplaceSoundPcm(LoadedRom& rom,
+                     SoundRecord& sound,
+                     const WavPcm16& wav,
+                     const BankWriteOptions& options,
+                     ReplacementResult& result,
+                     std::string& error);
+bool RepairN64Crc6102(std::vector<uint8_t>& z64,
+                      uint32_t& crc1,
+                      uint32_t& crc2,
+                      std::string& error);
+bool SaveRomZ64(LoadedRom& rom,
+                const std::filesystem::path& path,
+                uint32_t& crc1,
+                uint32_t& crc2,
+                std::string& error);
 bool WriteMonoPcm16Wav(const std::filesystem::path& path,
                        const std::vector<int16_t>& samples,
                        uint32_t sampleRate,

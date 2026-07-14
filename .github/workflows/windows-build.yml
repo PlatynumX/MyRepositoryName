@@ -28,9 +28,13 @@ jobs:
           Copy-Item build/Release/AKISoundStudio.exe package/
           Copy-Item data/*.csv package/data/
           Copy-Item README.md,LICENSE package/
-          Compress-Archive -Path package/* -DestinationPath AKISoundStudio-v0.1-win64.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: AKISoundStudio-v0.1-win64
-          path: AKISoundStudio-v0.1-win64.zip
+          name: AKISoundStudio-v0.4-win64
+          path: |
+            package/AKISoundStudio.exe
+            package/data
+            package/README.md
+            package/LICENSE
+          if-no-files-found: error
