@@ -186,13 +186,35 @@ int main(int argc, char** argv) {
     oversizedWav.monoSamples = decoded;
     oversizedWav.monoSamples.insert(oversizedWav.monoSamples.end(), 160, 0);
     aki::ReplacementResult oversizedResult;
-    if (!aki::ReplaceSoundPcm(oversized, *oversizedTarget, oversizedWav,
-                              oversizedResult, error)) {
-        return Fail("oversized bank repack replacement failed: " + error);
+    const bool oversizedOk = aki::ReplaceSoundPcm(
+        oversized, *oversizedTarget, oversizedWav, oversizedResult, error);
+    if (oversizedOk) {
+        if (!oversizedResult.bankRepacked ||
+            oversizedResult.encodedBytes <= target->slotCapacityBytes()) {
+            return Fail("oversized replacement did not exercise bank-local TBL repack");
+        }
+    } else if (error.find("TBL is too large") == std::string::npos) {
+        return Fail("oversized replacement failed with an unexpected error: " + error);
     }
-    if (!oversizedResult.bankRepacked ||
-        oversizedResult.encodedBytes <= target->slotCapacityBytes()) {
-        return Fail("oversized replacement did not exercise bank-local TBL repack");
+
+    // Regression guard for v0.4.1: a bank repack must not zero or alter the
+    // following sequence/control data that lives between one bank's exact TBL
+    // end and the next CTL. The normal round-trip replacement above should
+    // only touch the selected bank's actual waveform extent and CTL records.
+    if (rom.profile->id == aki::GameId::WrestleMania2000) {
+        const size_t protectedOffset = 0x0143FD70; // WM2000 Bank 02 sequence object
+        if (!std::equal(rom.z64.begin() + protectedOffset,
+                        rom.z64.begin() + protectedOffset + 0x100,
+                        patched.z64.begin() + protectedOffset)) {
+            return Fail("WM2000 protected entrance sequence data was modified by bank repack");
+        }
+    } else if (rom.profile->id == aki::GameId::VirtualProWrestling2) {
+        const size_t protectedOffset = 0x0156E7D0; // VPW2 Bank 02 sequence object
+        if (!std::equal(rom.z64.begin() + protectedOffset,
+                        rom.z64.begin() + protectedOffset + 0x100,
+                        patched.z64.begin() + protectedOffset)) {
+            return Fail("VPW2 protected entrance sequence data was modified by bank repack");
+        }
     }
 
     if (argc >= 4) {

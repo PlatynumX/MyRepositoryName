@@ -102,3 +102,15 @@ tests/              Parser, decoder, encoder, repack and CRC smoke tests
 ```
 
 No ROM data or copyrighted game audio is included.
+
+
+## v0.4.1 hotfix
+
+- Fixed bank-local TBL sizing. v0.4.0 incorrectly treated the gap to the next CTL as writable TBL space. In AKI ROMs, sequence objects and other packed data can live in that gap. Repacking now sizes each TBL from that bank's own wave records.
+- Removed final TBL alignment padding after the last waveform, because several AKI banks have non-TBL data immediately after the exact final ADPCM byte.
+- Oversized replacements still work through bank-local repack when the rebuilt TBL fits the original waveform extent, or through Expert override when the user explicitly approves a larger end offset.
+
+
+### Important v0.4.1 hotfix note
+
+Do not use v0.4.0 for ROM saving. It could clear data between a bank's exact TBL end and the next CTL block. In WM2000 and VPW2 that gap may contain the entrance-music sequence object or other packed data. v0.4.1 fixes the normal allocation to the exact waveform extent and keeps Expert override explicit.

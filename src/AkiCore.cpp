@@ -451,24 +451,63 @@ bool ComputeBankAllocation(const LoadedRom& rom,
         return false;
     }
 
-    uint32_t waveEnd = 0;
-    if (rom.profile) {
-        for (const auto& other : rom.profile->banks) {
-            if (other.controlOffset > bank.waveOffset &&
-                (waveEnd == 0 || other.controlOffset < waveEnd)) {
-                waveEnd = other.controlOffset;
-            }
+    // v0.4.1 correction:
+    // The old v0.4 code treated everything between this bank's TBL start and
+    // the next CTL as writable TBL capacity. That is wrong for AKI games: the
+    // next bank's sequence object, and sometimes unrelated packed data, can sit
+    // immediately after the last waveform and before the next CTL. Repacking a
+    // bank must therefore use the bank's exact original waveform-data extent,
+    // derived from its own records, unless the user enables Expert override.
+    if (!HasMagic(rom.z64, bank.controlOffset, kPtrTablesMagic, 15)) {
+        error = "Bank " + Hex4(bank.bankId) + " does not contain N64 PtrTablesV2 at ROM 0x" +
+                Hex8(bank.controlOffset) + ".";
+        return false;
+    }
+
+    const uint32_t count = ReadBe32(rom.z64, bank.controlOffset + 0x20);
+    const uint32_t recordTableRelative = ReadBe32(rom.z64, bank.controlOffset + 0x2C);
+    if (count == 0 || count > 0x10000) {
+        error = "Invalid sound count while sizing bank " + Hex4(bank.bankId) + ".";
+        return false;
+    }
+
+    const uint64_t recordTableEnd =
+        static_cast<uint64_t>(bank.controlOffset) +
+        recordTableRelative +
+        static_cast<uint64_t>(count) * 4ULL;
+    if (recordTableEnd > rom.z64.size()) {
+        error = "Bank " + Hex4(bank.bankId) + " record table is outside the ROM while sizing TBL.";
+        return false;
+    }
+
+    uint64_t maxWaveEnd = bank.waveOffset;
+    for (uint32_t id = 0; id < count; ++id) {
+        const uint32_t recordRelative =
+            ReadBe32(rom.z64, bank.controlOffset + recordTableRelative + id * 4U);
+        const uint64_t recordOffset = static_cast<uint64_t>(bank.controlOffset) + recordRelative;
+        if (recordOffset + 8ULL > rom.z64.size()) {
+            error = "Bank " + Hex4(bank.bankId) + " sound " + Hex4(id) +
+                    " has an invalid control record while sizing TBL.";
+            return false;
         }
+        const uint32_t relativeWave = ReadBe32(rom.z64, static_cast<size_t>(recordOffset));
+        const uint32_t encodedBytes = ReadBe32(rom.z64, static_cast<size_t>(recordOffset) + 4U);
+        const uint64_t absoluteEnd =
+            static_cast<uint64_t>(bank.waveOffset) + relativeWave + encodedBytes;
+        if (absoluteEnd > rom.z64.size()) {
+            error = "Bank " + Hex4(bank.bankId) + " sound " + Hex4(id) +
+                    " extends outside the ROM while sizing TBL.";
+            return false;
+        }
+        maxWaveEnd = std::max(maxWaveEnd, absoluteEnd);
     }
-    if (waveEnd == 0 && rom.profile) {
-        if (rom.profile->id == GameId::WrestleMania2000) waveEnd = 0x01B20CD0;
-        else if (rom.profile->id == GameId::VirtualProWrestling2) waveEnd = 0x01F445B0;
+
+    if (maxWaveEnd <= bank.waveOffset || maxWaveEnd > rom.z64.size()) {
+        error = "Bank " + Hex4(bank.bankId) + " has an invalid original TBL extent.";
+        return false;
     }
-    if (waveEnd == 0) waveEnd = FindTrailingPaddingStart(rom.z64);
-    if (waveEnd <= bank.waveOffset || waveEnd > rom.z64.size()) {
-        waveEnd = static_cast<uint32_t>(rom.z64.size());
-    }
-    allocation.normalWaveEndOffset = waveEnd;
+
+    allocation.normalWaveEndOffset = static_cast<uint32_t>(maxWaveEnd);
     return true;
 }
 
@@ -1410,8 +1449,10 @@ bool ReplaceSoundPcm(LoadedRom& rom,
         rebuiltTbl.insert(rebuiltTbl.end(), bytes.begin(), bytes.end());
     }
 
-    const size_t finalAligned = Align16Size(rebuiltTbl.size());
-    if (finalAligned > rebuiltTbl.size()) rebuiltTbl.resize(finalAligned, 0);
+    // Do not add final alignment padding after the last waveform. Several AKI
+    // banks have another sequence/control blob immediately after the exact last
+    // ADPCM byte. Offsets for following waves are aligned before each wave;
+    // nothing needs the bank TBL's final byte count to be 16-byte aligned.
 
     result.inputSampleRate = wav.sampleRate;
     result.inputSamples = static_cast<uint32_t>(wav.monoSamples.size());
@@ -1456,6 +1497,9 @@ bool ReplaceSoundPcm(LoadedRom& rom,
     // rebuilt TBL back into the bank's allocated ROM range.
     auto fillBegin = rom.z64.begin() + static_cast<std::ptrdiff_t>(allocation.waveStartOffset);
     auto fillEnd = rom.z64.begin() + static_cast<std::ptrdiff_t>(allowedWaveEnd);
+    // Clear only the exact allowed TBL extent. In normal mode that is the
+    // original waveform-data extent, not the gap to the next CTL. Expert mode
+    // may deliberately extend this range after the blank/force checks above.
     std::fill(fillBegin, fillEnd, 0);
     std::copy(rebuiltTbl.begin(), rebuiltTbl.end(), fillBegin);
 

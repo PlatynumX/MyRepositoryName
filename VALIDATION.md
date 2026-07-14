@@ -7,7 +7,7 @@ Validation performed in the build workspace before packaging.
 The platform-independent core configured and built successfully with GCC 14.2.0 on Linux:
 
 ```text
-cmake -S AKISoundStudio-v0.4.0-source -B aki04-build -DCMAKE_BUILD_TYPE=Release
+cmake -S AKISoundStudio-v0.4.1-source -B aki04-build -DCMAKE_BUILD_TYPE=Release
 cmake --build aki04-build -j2
 ```
 
@@ -47,3 +47,20 @@ That proves v0.4 no longer requires the replacement to fit the original sample s
 - Normal mode rejects rebuilt TBLs that exceed the known allocation.
 - Expert override validates hex end offsets and checks that newly claimed area is blank unless Force is enabled.
 - Save still repairs CIC-6102 CRC1/CRC2.
+
+
+## v0.4.1 hotfix
+
+- Fixed bank-local TBL sizing. v0.4.0 incorrectly treated the gap to the next CTL as writable TBL space. In AKI ROMs, sequence objects and other packed data can live in that gap. Repacking now sizes each TBL from that bank's own wave records.
+- Removed final TBL alignment padding after the last waveform, because several AKI banks have non-TBL data immediately after the exact final ADPCM byte.
+- Oversized replacements still work through bank-local repack when the rebuilt TBL fits the original waveform extent, or through Expert override when the user explicitly approves a larger end offset.
+
+
+### v0.4.1 protected-data regression test
+
+Full parser/decoder smoke tests passed against the uploaded WM2000 and VPW2 ROMs after the TBL sizing fix. The test now verifies that repacking a Bank 01 sound does **not** alter the following entrance-music sequence objects:
+
+- WM2000 protected offset: `0x0143FD70`
+- VPW2 protected offset: `0x0156E7D0`
+
+This specifically covers the v0.4.0 bug where replacing a Bank 01 sound could zero the entrance-music sequence data and leave that bank silent.
