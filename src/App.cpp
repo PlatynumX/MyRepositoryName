@@ -27,7 +27,7 @@
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"AKISoundStudioWindow";
-constexpr wchar_t kAppTitle[] = L"AKI Sound Studio 0.4.0";
+constexpr wchar_t kAppTitle[] = L"AKI Sound Studio 0.5.0";
 
 constexpr int IDC_OPEN_ROM = 1001;
 constexpr int IDC_EXPORT_CSV = 1002;
@@ -49,6 +49,8 @@ constexpr int IDC_CTL_OVERRIDE_END = 1017;
 constexpr int IDC_TBL_OVERRIDE_END = 1018;
 constexpr int IDC_FORCE_OVERRIDE = 1019;
 constexpr int IDC_OVERRIDE_LABEL = 1020;
+constexpr int IDC_NAME = 1021;
+constexpr int IDC_APPLY_METADATA = 1022;
 
 constexpr int ID_FILE_OPEN = 40001;
 constexpr int ID_FILE_EXPORT_WAV = 40002;
@@ -59,6 +61,10 @@ constexpr int ID_STOP_PLAYBACK = 40006;
 constexpr int ID_HELP_ABOUT = 40007;
 constexpr int ID_FILE_REPLACE_WAV = 40008;
 constexpr int ID_FILE_SAVE_ROM = 40009;
+constexpr int ID_FILE_IMPORT_PROFILE = 40010;
+constexpr int ID_FILE_EXPORT_PROFILE = 40011;
+constexpr int ID_TOOLS_AUTODETECT = 40012;
+constexpr int ID_EDIT_APPLY_METADATA = 40013;
 
 struct AppState {
     HWND mainWindow = nullptr;
@@ -69,7 +75,9 @@ struct AppState {
     HWND searchEdit = nullptr;
     HWND soundList = nullptr;
     HWND detailsEdit = nullptr;
+    HWND nameEdit = nullptr;
     HWND rateEdit = nullptr;
+    HWND applyMetadataButton = nullptr;
     HWND playButton = nullptr;
     HWND stopButton = nullptr;
     HWND exportWavButton = nullptr;
@@ -205,6 +213,22 @@ std::wstring OpenWavDialog() {
     return filename;
 }
 
+
+std::wstring OpenCsvDialog(const wchar_t* title) {
+    wchar_t filename[32768]{};
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = gApp.mainWindow;
+    dialog.lpstrFilter = L"CSV files (*.csv)\0*.csv\0All files (*.*)\0*.*\0";
+    dialog.lpstrFile = filename;
+    dialog.nMaxFile = static_cast<DWORD>(std::size(filename));
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    dialog.lpstrTitle = title;
+    if (!gApp.lastExportDirectory.empty()) dialog.lpstrInitialDir = gApp.lastExportDirectory.c_str();
+    if (!GetOpenFileNameW(&dialog)) return {};
+    return filename;
+}
+
 std::wstring SaveFileDialog(const wchar_t* title,
                             const wchar_t* filter,
                             const wchar_t* defaultExtension,
@@ -237,7 +261,9 @@ void EnableRomActions(bool enabled) {
     EnableWindow(gApp.searchEdit, enabled);
     EnableWindow(gApp.soundList, enabled);
     EnableWindow(gApp.detailsEdit, enabled);
+    EnableWindow(gApp.nameEdit, enabled);
     EnableWindow(gApp.rateEdit, enabled);
+    EnableWindow(gApp.applyMetadataButton, enabled);
     EnableWindow(gApp.playButton, enabled);
     EnableWindow(gApp.stopButton, enabled);
     EnableWindow(gApp.exportWavButton, enabled);
@@ -382,12 +408,14 @@ void UpdateSelectionDetails() {
     const auto selected = SelectedSoundIndex();
     if (!selected) {
         SetWindowTextW(gApp.detailsEdit, L"Select a sound to inspect its ROM metadata and rate evidence.");
+        SetWindowTextW(gApp.nameEdit, L"");
         SetWindowTextW(gApp.rateEdit, L"");
         return;
     }
     const auto& sound = gApp.rom.sounds[*selected];
     const std::wstring details = SoundDetails(sound);
     SetWindowTextW(gApp.detailsEdit, details.c_str());
+    SetWindowTextW(gApp.nameEdit, Utf8ToWide(sound.label.name).c_str());
     SetWindowTextW(gApp.rateEdit,
                    sound.label.rate.primaryHz ? std::to_wstring(*sound.label.rate.primaryHz).c_str() : L"");
 }
@@ -589,6 +617,82 @@ void ExportMetadataCsv() {
 }
 
 
+void ExportHackProfileCsv() {
+    if (!gApp.romLoaded) return;
+    const std::wstring suggested = gApp.rom.profile
+        ? Utf8ToWide(gApp.rom.profile->gameCode) + L"_hack_profile.csv"
+        : L"aki_hack_profile.csv";
+    const std::wstring path = SaveFileDialog(L"Export hack profile / editable sound list",
+                                              L"CSV files (*.csv)\0*.csv\0All files (*.*)\0*.*\0",
+                                              L"csv",
+                                              suggested);
+    if (path.empty()) return;
+    std::string error;
+    if (!aki::ExportHackProfileCsv(gApp.rom, path, error)) {
+        ShowError(Utf8ToWide(error));
+        return;
+    }
+    gApp.lastExportDirectory = std::filesystem::path(path).parent_path();
+    SetStatus(L"Exported hack profile CSV with bank locations and editable list entries.");
+}
+
+void ImportHackProfileCsv() {
+    if (!gApp.romLoaded) return;
+    const std::wstring path = OpenCsvDialog(L"Import hack profile / editable sound list");
+    if (path.empty()) return;
+    std::string error;
+    if (!aki::ImportHackProfileCsv(gApp.rom, path, error)) {
+        ShowError(Utf8ToWide(error));
+        return;
+    }
+    gApp.lastExportDirectory = std::filesystem::path(path).parent_path();
+    RefreshSoundList();
+    UpdateSelectionDetails();
+    SetStatus(L"Imported hack profile CSV.");
+}
+
+void AutoDetectSoundLocations() {
+    if (!gApp.romLoaded) return;
+    std::string error;
+    if (!aki::AutoDetectSoundBankLocations(gApp.rom, error)) {
+        ShowError(Utf8ToWide(error));
+        return;
+    }
+    if (!aki::ParseAkiBanks(gApp.rom, &gApp.labels, error)) {
+        ShowError(Utf8ToWide(error));
+        return;
+    }
+    RefreshSoundList();
+    UpdateSelectionDetails();
+    SetStatus(L"Auto-detected AKI sound bank locations and reparsed the ROM.");
+}
+
+void ApplyMetadataEdit() {
+    const auto selected = SelectedSoundIndex();
+    if (!selected) return;
+    auto& sound = gApp.rom.sounds[*selected];
+    sound.label.name = WideToUtf8(GetWindowTextString(gApp.nameEdit));
+    const std::wstring rateText = TrimWide(GetWindowTextString(gApp.rateEdit));
+    if (rateText.empty()) {
+        sound.label.rate.primaryHz.reset();
+        sound.label.rate.confidence = aki::RateConfidence::Unknown;
+        sound.label.rate.method.clear();
+    } else {
+        const uint32_t rate = SelectedRateOrZero();
+        if (rate == 0) {
+            ShowError(L"Rate must be blank or a whole-number Hz value between 1 and 384000.");
+            return;
+        }
+        sound.label.rate.primaryHz = rate;
+        sound.label.rate.confidence = aki::RateConfidence::ManualOverride;
+        sound.label.rate.method = "User-edited list entry";
+    }
+    RefreshSoundList();
+    UpdateSelectionDetails();
+    SetStatus(L"Updated list entry in memory. Export a hack profile CSV to reuse it with this hack.");
+}
+
+
 void ReplaceSelectedWav() {
     const auto selected = SelectedSoundIndex();
     if (!selected) {
@@ -741,7 +845,7 @@ void OpenExportFolder() {
 
 void ShowAbout() {
     const wchar_t* text =
-        L"AKI Sound Studio 0.4\r\n\r\n"
+        L"AKI Sound Studio 0.5\r\n\r\n"
         L"Windows-only sound-bank editor for Virtual Pro-Wrestling 2 and WWF WrestleMania 2000.\r\n\r\n"
         L"Version 0.3 adds:\r\n"
         L"• 16-bit mono/stereo PCM WAV import\r\n"
@@ -778,7 +882,9 @@ void LayoutControls(HWND window, int width, int height) {
     MoveWindow(gApp.soundList, margin, y, listWidth, contentHeight, TRUE);
 
     const int detailsX = margin * 2 + listWidth;
-    MoveWindow(gApp.detailsEdit, detailsX, y, detailsWidth, contentHeight - 150, TRUE);
+    MoveWindow(gApp.detailsEdit, detailsX, y, detailsWidth, contentHeight - 184, TRUE);
+    MoveWindow(gApp.nameEdit, detailsX, y + contentHeight - 176, 265, 26, TRUE);
+    MoveWindow(gApp.applyMetadataButton, detailsX + 273, y + contentHeight - 176, 117, 26, TRUE);
     MoveWindow(gApp.rateEdit, detailsX, y + contentHeight - 140, 105, 26, TRUE);
     MoveWindow(gApp.playButton, detailsX + 113, y + contentHeight - 140, 72, 26, TRUE);
     MoveWindow(gApp.stopButton, detailsX + 193, y + contentHeight - 140, 62, 26, TRUE);
@@ -828,6 +934,10 @@ void CreateMainControls(HWND window) {
     gApp.detailsEdit = CreateControl(L"EDIT", L"Select a sound to inspect its ROM metadata and rate evidence.",
                                      ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_BORDER,
                                      IDC_DETAILS, window, WS_EX_CLIENTEDGE);
+    gApp.nameEdit = CreateControl(L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP,
+                                  IDC_NAME, window, WS_EX_CLIENTEDGE);
+    Edit_SetCueBannerText(gApp.nameEdit, L"Editable list name...");
+    gApp.applyMetadataButton = CreateControl(L"BUTTON", L"Apply list edit", BS_PUSHBUTTON | WS_TABSTOP, IDC_APPLY_METADATA, window);
     gApp.rateEdit = CreateControl(L"EDIT", L"", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP,
                                   IDC_RATE, window, WS_EX_CLIENTEDGE);
     gApp.playButton = CreateControl(L"BUTTON", L"Play", BS_PUSHBUTTON | WS_TABSTOP, IDC_PLAY, window);
@@ -845,8 +955,8 @@ void CreateMainControls(HWND window) {
                                 IDC_STATUS, window);
 
     const HWND controls[]{gApp.openButton, gApp.saveRomButton, gApp.exportCsvButton, gApp.openFolderButton, gApp.romSummary,
-                          gApp.bankCombo, gApp.searchEdit, gApp.soundList, gApp.detailsEdit, gApp.rateEdit,
-                          gApp.playButton, gApp.stopButton, gApp.exportWavButton, gApp.replaceWavButton, gApp.overrideLabel, gApp.overrideEnableCheck, gApp.ctlOverrideEndEdit, gApp.tblOverrideEndEdit, gApp.forceOverrideCheck, gApp.status};
+                          gApp.bankCombo, gApp.searchEdit, gApp.soundList, gApp.detailsEdit, gApp.nameEdit, gApp.rateEdit,
+                          gApp.applyMetadataButton, gApp.playButton, gApp.stopButton, gApp.exportWavButton, gApp.replaceWavButton, gApp.overrideLabel, gApp.overrideEnableCheck, gApp.ctlOverrideEndEdit, gApp.tblOverrideEndEdit, gApp.forceOverrideCheck, gApp.status};
     for (HWND control : controls) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 
     EnableRomActions(false);
@@ -861,9 +971,16 @@ HMENU CreateAppMenu() {
     AppendMenuW(file, MF_STRING, ID_FILE_REPLACE_WAV, L"&Replace selected sound from WAV...");
     AppendMenuW(file, MF_STRING, ID_FILE_EXPORT_WAV, L"Export selected &WAV...");
     AppendMenuW(file, MF_STRING, ID_FILE_EXPORT_CSV, L"Export sound &report...");
+    AppendMenuW(file, MF_STRING, ID_FILE_IMPORT_PROFILE, L"Import hack &profile / list...");
+    AppendMenuW(file, MF_STRING, ID_FILE_EXPORT_PROFILE, L"Export hack profile / &list...");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, ID_FILE_EXIT, L"E&xit");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"&File");
+
+    HMENU tools = CreatePopupMenu();
+    AppendMenuW(tools, MF_STRING, ID_EDIT_APPLY_METADATA, L"Apply selected list &edit");
+    AppendMenuW(tools, MF_STRING, ID_TOOLS_AUTODETECT, L"Auto-detect sound &locations");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(tools), L"&Tools");
 
     HMENU playback = CreatePopupMenu();
     AppendMenuW(playback, MF_STRING, ID_PLAY_SELECTED, L"&Play selected\tSpace");
@@ -893,7 +1010,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (id == IDC_OPEN_ROM || id == ID_FILE_OPEN) OpenRom();
             else if (id == IDC_SAVE_ROM || id == ID_FILE_SAVE_ROM) SavePatchedRom();
             else if (id == IDC_REPLACE_WAV || id == ID_FILE_REPLACE_WAV) ReplaceSelectedWav();
+            else if (id == IDC_APPLY_METADATA || id == ID_EDIT_APPLY_METADATA) ApplyMetadataEdit();
             else if (id == IDC_EXPORT_CSV || id == ID_FILE_EXPORT_CSV) ExportMetadataCsv();
+            else if (id == ID_FILE_IMPORT_PROFILE) ImportHackProfileCsv();
+            else if (id == ID_FILE_EXPORT_PROFILE) ExportHackProfileCsv();
+            else if (id == ID_TOOLS_AUTODETECT) AutoDetectSoundLocations();
             else if (id == IDC_EXPORT_WAV || id == ID_FILE_EXPORT_WAV) ExportSelectedWav();
             else if (id == IDC_PLAY || id == ID_PLAY_SELECTED) PlaySelected();
             else if (id == IDC_STOP || id == ID_STOP_PLAYBACK) StopPlayback();

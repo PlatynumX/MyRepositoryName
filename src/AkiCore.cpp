@@ -435,6 +435,113 @@ const BankDefinition* FindBankDefinition(const LoadedRom& rom, uint16_t bankId) 
     return nullptr;
 }
 
+
+uint32_t ExpectedSoundCount(GameId game, uint16_t bankId) {
+    if (game == GameId::WrestleMania2000) {
+        switch (bankId) {
+            case 0: return 46;
+            case 1: return 147;
+            case 2: return 45;
+            default: return 0;
+        }
+    }
+    if (game == GameId::VirtualProWrestling2) {
+        switch (bankId) {
+            case 0: return 46;
+            case 1: return 119;
+            case 2: return 10;
+            case 3: return 92;
+            case 4: return 87;
+            case 5: return 36;
+            case 6: return 63;
+            case 7: return 63;
+            default: return 0;
+        }
+    }
+    return 0;
+}
+
+bool LooksLikeAkiBankAt(const std::vector<uint8_t>& rom,
+                       uint32_t controlOffset,
+                       uint32_t expectedCount,
+                       uint32_t waveOffset) {
+    if (controlOffset + 0x30 > rom.size() || waveOffset >= rom.size()) return false;
+    if (!HasMagic(rom, controlOffset, kPtrTablesMagic, 15)) return false;
+    const uint32_t count = ReadBe32(rom, controlOffset + 0x20);
+    if (expectedCount != 0 && count != expectedCount) return false;
+    if (count == 0 || count > 0x10000) return false;
+    const uint32_t recordTableRelative = ReadBe32(rom, controlOffset + 0x2C);
+    const uint64_t recordTableEnd = static_cast<uint64_t>(controlOffset) +
+        recordTableRelative + static_cast<uint64_t>(count) * 4ULL;
+    if (recordTableEnd > rom.size()) return false;
+
+    uint32_t checked = 0;
+    const uint32_t sampleLimit = std::min<uint32_t>(count, 8);
+    for (uint32_t id = 0; id < count && checked < sampleLimit; ++id) {
+        const uint32_t recordRelative = ReadBe32(rom, controlOffset + recordTableRelative + id * 4U);
+        const uint64_t recordOffset = static_cast<uint64_t>(controlOffset) + recordRelative;
+        if (recordOffset + 0x18ULL > rom.size()) return false;
+        const uint32_t relativeWave = ReadBe32(rom, static_cast<size_t>(recordOffset));
+        const uint32_t encodedBytes = ReadBe32(rom, static_cast<size_t>(recordOffset) + 4U);
+        const uint32_t bookRelative = ReadBe32(rom, static_cast<size_t>(recordOffset) + 0x10U);
+        if (encodedBytes == 0 || encodedBytes > 0x02000000 || (encodedBytes % 9U) != 0) return false;
+        if (bookRelative == 0) return false;
+        const uint64_t waveEnd = static_cast<uint64_t>(waveOffset) + relativeWave + encodedBytes;
+        if (waveEnd > rom.size()) return false;
+        ++checked;
+    }
+    return checked != 0;
+}
+
+std::vector<uint32_t> FindPtrTableCandidates(const std::vector<uint8_t>& rom) {
+    std::vector<uint32_t> offsets;
+    const size_t magicLength = std::strlen(kPtrTablesMagic);
+    for (size_t pos = 0; pos + magicLength <= rom.size(); ++pos) {
+        if (std::memcmp(rom.data() + pos, kPtrTablesMagic, magicLength) == 0) {
+            offsets.push_back(static_cast<uint32_t>(pos));
+            pos += magicLength - 1;
+        }
+    }
+    return offsets;
+}
+
+RateConfidence ParseConfidenceText(std::string value) {
+    value = Trim(value);
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    if (value == "reference" || value == "confirmed" || value == "confirmed reference") {
+        return RateConfidence::ConfirmedReference;
+    }
+    if (value == "estimate" || value == "reference estimate") return RateConfidence::ReferenceEstimate;
+    if (value == "rom-derived" || value == "rom derived") return RateConfidence::RomDerived;
+    if (value == "manual" || value == "manual override") return RateConfidence::ManualOverride;
+    return RateConfidence::Unknown;
+}
+
+int FindHeaderIndex(const std::vector<std::string>& header, const std::string& name) {
+    for (size_t i = 0; i < header.size(); ++i) {
+        std::string value = Trim(header[i]);
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (value == name) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+std::string FieldOrEmpty(const std::vector<std::string>& row, int index) {
+    if (index < 0 || static_cast<size_t>(index) >= row.size()) return {};
+    return row[static_cast<size_t>(index)];
+}
+
+uint32_t ParseHexOffsetFlexible(const std::string& value) {
+    std::string text = Trim(value);
+    if (text.empty()) return 0;
+    if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) text = text.substr(2);
+    return static_cast<uint32_t>(std::stoul(text, nullptr, 16));
+}
+
 bool ComputeBankAllocation(const LoadedRom& rom,
                            const BankDefinition& bank,
                            BankAllocation& allocation,
@@ -731,11 +838,13 @@ bool LoadRom(const std::filesystem::path& path, LoadedRom& out, std::string& err
     out.title = CleanAscii(out.z64.data() + 0x20, 20);
     out.gameCode = CleanAscii(out.z64.data() + 0x3B, 4);
     out.sha1 = Sha1Hex(out.z64);
-    out.profile = DetectProfile(out.gameCode);
-    if (!out.profile) {
-        error = "Unsupported game code '" + out.gameCode + "'. Version 0.1 supports NWXE and NA2J only.";
+    const GameProfile* detectedProfile = DetectProfile(out.gameCode);
+    if (!detectedProfile) {
+        error = "Unsupported game code '" + out.gameCode + "'. Version 0.5 supports NWXE and NA2J only.";
         return false;
     }
+    out.customProfile = *detectedProfile;
+    out.profile = &out.customProfile;
     return true;
 }
 
@@ -747,6 +856,22 @@ bool ParseAkiBanks(LoadedRom& rom, const LabelDatabase* labels, std::string& err
     rom.sounds.clear();
 
     try {
+        bool needsAutoDetect = false;
+        for (const auto& bank : rom.profile->banks) {
+            if (!HasMagic(rom.z64, bank.controlOffset, kPtrTablesMagic, 15)) {
+                needsAutoDetect = true;
+                break;
+            }
+        }
+        if (needsAutoDetect) {
+            std::string detectError;
+            if (!AutoDetectSoundBankLocations(rom, detectError)) {
+                error = "Configured sound locations failed and auto-detection could not recover them: " + detectError;
+                rom.sounds.clear();
+                return false;
+            }
+        }
+
         for (const auto& bank : rom.profile->banks) {
             if (!HasMagic(rom.z64, bank.controlOffset, kPtrTablesMagic, 15)) {
                 error = "Bank " + Hex4(bank.bankId) + " does not contain N64 PtrTablesV2 at ROM 0x" + Hex8(bank.controlOffset) + ".";
@@ -1598,6 +1723,266 @@ bool SaveRomZ64(LoadedRom& rom,
         return false;
     }
     rom.sha1 = Sha1Hex(rom.z64);
+    return true;
+}
+
+
+bool AutoDetectSoundBankLocations(LoadedRom& rom, std::string& error) {
+    error.clear();
+    if (!rom.profile) {
+        error = "No AKI game profile is selected.";
+        return false;
+    }
+    rom.customProfile = *rom.profile;
+    rom.profile = &rom.customProfile;
+
+    const auto candidates = FindPtrTableCandidates(rom.z64);
+    if (candidates.empty()) {
+        error = "No N64 PtrTablesV2 control blocks were found.";
+        return false;
+    }
+
+    std::set<uint32_t> used;
+    for (auto& bank : rom.customProfile.banks) {
+        const uint32_t expectedCount = ExpectedSoundCount(rom.customProfile.id, bank.bankId);
+        const int64_t waveDelta = static_cast<int64_t>(bank.waveOffset) - bank.controlOffset;
+        const int64_t sequenceDelta = bank.sequenceObjectOffset == 0
+            ? 0
+            : static_cast<int64_t>(bank.sequenceObjectOffset) - bank.controlOffset;
+
+        uint32_t bestControl = 0;
+        for (const uint32_t candidate : candidates) {
+            if (used.count(candidate)) continue;
+            const int64_t guessedWave = static_cast<int64_t>(candidate) + waveDelta;
+            if (guessedWave <= 0 || guessedWave > static_cast<int64_t>(rom.z64.size())) continue;
+            if (!LooksLikeAkiBankAt(rom.z64, candidate, expectedCount, static_cast<uint32_t>(guessedWave))) continue;
+            bestControl = candidate;
+            break;
+        }
+        if (bestControl == 0) {
+            error = "Could not auto-detect control block for bank " + Hex4(bank.bankId) +
+                    " with the expected sound count " + std::to_string(expectedCount) + ".";
+            return false;
+        }
+        used.insert(bestControl);
+        bank.controlOffset = bestControl;
+        bank.waveOffset = static_cast<uint32_t>(static_cast<int64_t>(bestControl) + waveDelta);
+        if (bank.sequenceObjectOffset != 0) {
+            const int64_t guessedSequence = static_cast<int64_t>(bestControl) + sequenceDelta;
+            bank.sequenceObjectOffset = guessedSequence > 0 && guessedSequence < static_cast<int64_t>(rom.z64.size())
+                ? static_cast<uint32_t>(guessedSequence)
+                : 0;
+        }
+    }
+    return true;
+}
+
+bool ImportMetadataCsv(LoadedRom& rom,
+                       const std::filesystem::path& path,
+                       std::string& error) {
+    error.clear();
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        error = "Could not open metadata CSV: " + path.string();
+        return false;
+    }
+    std::string line;
+    if (!std::getline(input, line)) {
+        error = "The metadata CSV is empty.";
+        return false;
+    }
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const auto header = ParseCsvLine(line);
+    const int bankColumn = FindHeaderIndex(header, "bank");
+    const int idColumn = FindHeaderIndex(header, "id");
+    const int nameColumn = FindHeaderIndex(header, "name");
+    const int rateColumn = FindHeaderIndex(header, "rate_hz");
+    const int confidenceColumn = FindHeaderIndex(header, "confidence");
+    const int methodColumn = FindHeaderIndex(header, "method");
+    int noteColumn = FindHeaderIndex(header, "notes");
+    if (noteColumn < 0) noteColumn = FindHeaderIndex(header, "note");
+    if (bankColumn < 0 || idColumn < 0) {
+        error = "The metadata CSV must contain bank and id columns.";
+        return false;
+    }
+
+    size_t applied = 0;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (Trim(line).empty()) continue;
+        const auto fields = ParseCsvLine(line);
+        const uint16_t bank = static_cast<uint16_t>(ParseHex(FieldOrEmpty(fields, bankColumn)));
+        const uint16_t id = static_cast<uint16_t>(ParseHex(FieldOrEmpty(fields, idColumn)));
+        auto it = std::find_if(rom.sounds.begin(), rom.sounds.end(), [&](const SoundRecord& sound) {
+            return sound.bankId == bank && sound.soundId == id;
+        });
+        if (it == rom.sounds.end()) continue;
+        if (nameColumn >= 0) it->label.name = FieldOrEmpty(fields, nameColumn);
+        const std::string rate = Trim(FieldOrEmpty(fields, rateColumn));
+        if (!rate.empty()) it->label.rate.primaryHz = static_cast<uint32_t>(std::stoul(rate));
+        else it->label.rate.primaryHz.reset();
+        if (confidenceColumn >= 0) it->label.rate.confidence = ParseConfidenceText(FieldOrEmpty(fields, confidenceColumn));
+        if (methodColumn >= 0) it->label.rate.method = FieldOrEmpty(fields, methodColumn);
+        if (noteColumn >= 0) it->label.rate.note = FieldOrEmpty(fields, noteColumn);
+        ++applied;
+    }
+    if (applied == 0) {
+        error = "No metadata rows matched the loaded ROM's bank/id list.";
+        return false;
+    }
+    return true;
+}
+
+bool ExportHackProfileCsv(const LoadedRom& rom,
+                          const std::filesystem::path& path,
+                          std::string& error) {
+    error.clear();
+    if (!rom.profile) {
+        error = "No ROM profile is loaded.";
+        return false;
+    }
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        error = "Could not create hack profile CSV: " + path.string();
+        return false;
+    }
+    out << "kind,game_code,bank,id,name,rate_hz,confidence,method,control_offset,wave_offset,sequence_offset,description,note\r\n";
+    for (const auto& bank : rom.profile->banks) {
+        out << "bank," << CsvEscape(rom.profile->gameCode) << ','
+            << Hex4(bank.bankId) << ",,,,,,0x" << Hex8(bank.controlOffset)
+            << ",0x" << Hex8(bank.waveOffset)
+            << ",0x" << Hex8(bank.sequenceObjectOffset)
+            << ',' << CsvEscape(bank.description) << ",\r\n";
+    }
+    for (const auto& sound : rom.sounds) {
+        out << "sound," << CsvEscape(rom.profile->gameCode) << ','
+            << Hex4(sound.bankId) << ',' << Hex4(sound.soundId) << ','
+            << CsvEscape(sound.label.name) << ',';
+        if (sound.label.rate.primaryHz) out << *sound.label.rate.primaryHz;
+        out << ',' << CsvEscape(RateConfidenceText(sound.label.rate.confidence))
+            << ',' << CsvEscape(sound.label.rate.method)
+            << ",,,,," << CsvEscape(sound.label.rate.note) << "\r\n";
+    }
+    if (!out) {
+        error = "Failed while writing the hack profile CSV.";
+        return false;
+    }
+    return true;
+}
+
+bool ImportHackProfileCsv(LoadedRom& rom,
+                          const std::filesystem::path& path,
+                          std::string& error) {
+    error.clear();
+    if (!rom.profile) {
+        error = "No ROM profile is loaded.";
+        return false;
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        error = "Could not open hack profile CSV: " + path.string();
+        return false;
+    }
+    std::string line;
+    if (!std::getline(input, line)) {
+        error = "The hack profile CSV is empty.";
+        return false;
+    }
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const auto header = ParseCsvLine(line);
+    const int kindColumn = FindHeaderIndex(header, "kind");
+    const int gameColumn = FindHeaderIndex(header, "game_code");
+    const int bankColumn = FindHeaderIndex(header, "bank");
+    const int idColumn = FindHeaderIndex(header, "id");
+    const int nameColumn = FindHeaderIndex(header, "name");
+    const int rateColumn = FindHeaderIndex(header, "rate_hz");
+    const int confidenceColumn = FindHeaderIndex(header, "confidence");
+    const int methodColumn = FindHeaderIndex(header, "method");
+    const int controlColumn = FindHeaderIndex(header, "control_offset");
+    const int waveColumn = FindHeaderIndex(header, "wave_offset");
+    const int sequenceColumn = FindHeaderIndex(header, "sequence_offset");
+    const int descriptionColumn = FindHeaderIndex(header, "description");
+    int noteColumn = FindHeaderIndex(header, "note");
+    if (noteColumn < 0) noteColumn = FindHeaderIndex(header, "notes");
+    if (kindColumn < 0 || bankColumn < 0) {
+        error = "The hack profile CSV must contain kind and bank columns.";
+        return false;
+    }
+
+    struct PendingLabel {
+        uint16_t bank = 0;
+        uint16_t id = 0;
+        SoundLabel label;
+        bool hasRate = false;
+    };
+    std::vector<PendingLabel> labels;
+    bool bankLocationsChanged = false;
+
+    rom.customProfile = *rom.profile;
+    rom.profile = &rom.customProfile;
+
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (Trim(line).empty()) continue;
+        const auto fields = ParseCsvLine(line);
+        const std::string rowGame = Trim(FieldOrEmpty(fields, gameColumn));
+        if (!rowGame.empty() && rowGame != rom.profile->gameCode) continue;
+        std::string kind = Trim(FieldOrEmpty(fields, kindColumn));
+        std::transform(kind.begin(), kind.end(), kind.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        const uint16_t bankId = static_cast<uint16_t>(ParseHex(FieldOrEmpty(fields, bankColumn)));
+        if (kind == "bank") {
+            auto bankIt = std::find_if(rom.customProfile.banks.begin(), rom.customProfile.banks.end(), [&](const BankDefinition& bank) {
+                return bank.bankId == bankId;
+            });
+            if (bankIt == rom.customProfile.banks.end()) continue;
+            const uint32_t control = ParseHexOffsetFlexible(FieldOrEmpty(fields, controlColumn));
+            const uint32_t wave = ParseHexOffsetFlexible(FieldOrEmpty(fields, waveColumn));
+            const uint32_t sequence = ParseHexOffsetFlexible(FieldOrEmpty(fields, sequenceColumn));
+            if (control != 0 && wave != 0) {
+                bankIt->controlOffset = control;
+                bankIt->waveOffset = wave;
+                bankIt->sequenceObjectOffset = sequence;
+                bankLocationsChanged = true;
+            }
+            if (descriptionColumn >= 0) bankIt->description = FieldOrEmpty(fields, descriptionColumn);
+        } else if (kind == "sound") {
+            const std::string idText = FieldOrEmpty(fields, idColumn);
+            if (Trim(idText).empty()) continue;
+            PendingLabel pending;
+            pending.bank = bankId;
+            pending.id = static_cast<uint16_t>(ParseHex(idText));
+            if (nameColumn >= 0) pending.label.name = FieldOrEmpty(fields, nameColumn);
+            const std::string rate = Trim(FieldOrEmpty(fields, rateColumn));
+            if (!rate.empty()) {
+                pending.label.rate.primaryHz = static_cast<uint32_t>(std::stoul(rate));
+                pending.hasRate = true;
+            }
+            if (confidenceColumn >= 0) pending.label.rate.confidence = ParseConfidenceText(FieldOrEmpty(fields, confidenceColumn));
+            if (methodColumn >= 0) pending.label.rate.method = FieldOrEmpty(fields, methodColumn);
+            if (noteColumn >= 0) pending.label.rate.note = FieldOrEmpty(fields, noteColumn);
+            labels.push_back(std::move(pending));
+        }
+    }
+
+    if (bankLocationsChanged) {
+        if (!ParseAkiBanks(rom, nullptr, error)) return false;
+    }
+
+    size_t applied = 0;
+    for (const auto& pending : labels) {
+        auto it = std::find_if(rom.sounds.begin(), rom.sounds.end(), [&](const SoundRecord& sound) {
+            return sound.bankId == pending.bank && sound.soundId == pending.id;
+        });
+        if (it == rom.sounds.end()) continue;
+        it->label = pending.label;
+        ++applied;
+    }
+    if (!labels.empty() && applied == 0) {
+        error = "No sound label rows matched the loaded ROM after importing the profile.";
+        return false;
+    }
     return true;
 }
 

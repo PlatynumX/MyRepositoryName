@@ -130,6 +130,7 @@ struct LoadedRom {
     std::string title;
     std::string gameCode;
     std::string sha1;
+    GameProfile customProfile;
     const GameProfile* profile = nullptr;
     std::vector<SoundRecord> sounds;
 };
@@ -150,6 +151,7 @@ const GameProfile* DetectProfile(const std::string& gameCode);
 bool LoadRom(const std::filesystem::path& path, LoadedRom& out, std::string& error);
 bool ParseAkiBanks(LoadedRom& rom, const LabelDatabase* labels, std::string& error);
 void ApplyProfileRateRules(LoadedRom& rom);
+bool AutoDetectSoundBankLocations(LoadedRom& rom, std::string& error);
 bool GetBankAllocation(const LoadedRom& rom, uint16_t bankId, BankAllocation& allocation, std::string& error);
 
 std::vector<int16_t> DecodeSelectedSound(const LoadedRom& rom, const SoundRecord& sound, std::string& error);
@@ -193,6 +195,15 @@ bool ExportSoundToWav(const LoadedRom& rom,
 bool ExportMetadataCsv(const LoadedRom& rom,
                        const std::filesystem::path& path,
                        std::string& error);
+bool ImportMetadataCsv(LoadedRom& rom,
+                       const std::filesystem::path& path,
+                       std::string& error);
+bool ExportHackProfileCsv(const LoadedRom& rom,
+                          const std::filesystem::path& path,
+                          std::string& error);
+bool ImportHackProfileCsv(LoadedRom& rom,
+                          const std::filesystem::path& path,
+                          std::string& error);
 
 std::string RateConfidenceText(RateConfidence confidence);
 std::string Hex4(uint32_t value);
